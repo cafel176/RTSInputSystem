@@ -25,6 +25,8 @@
 #include "RTSInputPanelSettings.h"
 #include "RTSMoveNavigationProvider.h"
 #include "RTSSelectionSubsystem.h"
+// UMassBattleSystemFuncLib::RecordGroupMoveTargetsByEntity：把移动命令终点按组登记，供 HUD 画目标箭头。
+#include "MassBattleSystemFuncLib.h"
 
 #include "Subsystems/MassBattleSubsystem.h"
 #include "Subsystems/MassBattleNetworkSubsystem.h"
@@ -921,6 +923,10 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 
 	TArray<UMassBattleBPTaskAgentsMoveTo*> MoveTasks;
 	TArray<const FRTSMoveNavigationBatch*> TaskBatches;
+	// 目标箭头数据源：累积本次命令中每批"实体 → 目标坐标"。只在任务真正建起来后登记
+	// （见下方 RecordGroupMoveTargetsByEntity 的位置），被拒的命令不该留下箭头。
+	TArray<FEntityHandle> ArrowEntities;
+	TArray<FVector> ArrowLocations;
 	FMBMoveFailCondition MoveFailCondition;
 	// Normal terrain speeds can be below the native stuck threshold. Keep the
 	// original player/strategic order until arrival or replacement.
@@ -953,6 +959,9 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 		{
 			Goal.Locations.Init(Batch.Goal, Batch.Entities.Num());
 		}
+		// 与 Goal.Locations 同源同序：逐单位的最终目标点，正是箭头要指的终点。
+		ArrowEntities.Append(Batch.Entities);
+		ArrowLocations.Append(Goal.Locations);
 		UE_LOG(LogRTSCommand, Log,
 			TEXT("Move command batch: Units=%d Navigation=%s Layer=%d"),
 			Batch.Entities.Num(), GetNavigationModeName(Batch.Navigation.Mode),
@@ -980,6 +989,10 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 		}
 	}
 	if (MoveTasks.IsEmpty()) return false;
+	// 目标箭头数据源：把本次命令的目标坐标按"实体所属组"求平均后登记。每批的
+	// Entities / Goal.Locations 下标一一对齐，跨批累积后一次登记；与 RL 命令共用同一入口，
+	// HUD 不必区分命令来源。未形成编队时 Goal.Locations 就是批目标点，平均值即该点本身。
+	UMassBattleSystemFuncLib::RecordGroupMoveTargetsByEntity(WorldContext, ArrowEntities, ArrowLocations);
 	// The whole accepted batch is known before binding a business observer,
 	// including tasks that can finish synchronously during Activate.
 	if (TasksPrepared) TasksPrepared(MoveTasks, nullptr);
