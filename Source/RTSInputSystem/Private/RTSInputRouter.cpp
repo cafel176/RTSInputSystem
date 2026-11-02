@@ -4,6 +4,7 @@
 
 #include "RTSSelector.h"
 #include "RTSNavigationTestComponent.h"
+#include "Commands/RTSCommandParamPicker.h"
 #include "RTSInputPanelSettings.h"
 #include "RTSSelectionSubsystem.h"
 #include "RTSStrategyCursor.h"
@@ -146,6 +147,7 @@ void URTSInputRouter::BeginPlay()
 	{
 		this->EnsureSelector();
 		this->EnsureNavigationTest();
+		this->EnsureCommandParamPicker();
 		this->RegisterSelectionInputProcessor();
 		this->InstallStrategyMouseCursors();
 		this->BindInputMappingContext();
@@ -163,6 +165,11 @@ void URTSInputRouter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 URTSSelector* URTSInputRouter::GetSelector() const
 {
 	return Selector.Get();
+}
+
+URTSCommandParamPicker* URTSInputRouter::GetCommandParamPicker() const
+{
+	return CommandParamPicker.Get();
 }
 
 URTSNavigationTestComponent* URTSInputRouter::GetNavigationTest() const
@@ -231,6 +238,30 @@ void URTSInputRouter::EnsureNavigationTest()
 
 	NewNavigationTest->RegisterComponent();
 	NavigationTest = NewNavigationTest;
+}
+
+void URTSInputRouter::EnsureCommandParamPicker()
+{
+	if (IsValid(CommandParamPicker))
+	{
+		return;
+	}
+
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+
+	URTSCommandParamPicker* NewPicker = NewObject<URTSCommandParamPicker>(Owner, TEXT("RTSCommandParamPicker"));
+	if (!NewPicker)
+	{
+		return;
+	}
+
+	NewPicker->RegisterComponent();
+	NewPicker->OnPickingStateChanged.AddUniqueDynamic(this, &URTSInputRouter::HandlePickerStateChanged);
+	CommandParamPicker = NewPicker;
 }
 
 //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
@@ -360,10 +391,17 @@ void URTSInputRouter::SetInputMode(ERTSInputMode NewMode)
 
 	// 切换状态时把"进行中"的输入收尾，避免跨越状态的半截手势泄漏到另一个状态。
 	// 例：正在框选时切走，selector 仍停在 bIsSelecting；这里主动补一次抬起。
-	if (InputMode == ERTSInputMode::EntityManipulation && Selector)
+	if (InputMode == ERTSInputMode::Normal && Selector)
 	{
 		FInputActionValue Empty;
 		Selector->OnSelectionEnd(Empty);
+	}
+
+	// 从拾取状态切走时同步取消生成器（避免两边状态不一致）。
+	if (InputMode == ERTSInputMode::CommandParamPick && CommandParamPicker
+		&& CommandParamPicker->IsPicking() && NewMode != ERTSInputMode::CommandParamPick)
+	{
+		CommandParamPicker->StopPicking();
 	}
 
 	InputMode = NewMode;
@@ -375,7 +413,7 @@ void URTSInputRouter::SetNavigationTestActive(bool bActive)
 
 	const ERTSInputMode NewMode = bActive
 		? ERTSInputMode::NavigationTest
-		: ERTSInputMode::EntityManipulation;
+		: ERTSInputMode::Normal;
 
 	// 先切换输入模式（它会负责把进行中的 selector 手势收尾），再驱动组件起停，
 	// 这样两边的开关始终一致。
@@ -405,26 +443,114 @@ bool URTSInputRouter::IsNavigationTestActive() const
 	return InputMode == ERTSInputMode::NavigationTest;
 }
 
+//——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
+// 指令参数拾取
+//——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
+
+bool URTSInputRouter::BeginPickingParams(bool (URTSCommandParamPicker::*StartFn)())
+{
+	if (!StartFn)
+	{
+		return false;
+	}
+	EnsureCommandParamPicker();
+	if (!CommandParamPicker || InputMode != ERTSInputMode::Normal)
+	{
+		return false;
+	}
+
+	// 拾取期间 selector 不能留有半截手势；与 SetInputMode 切状态时的收尾同理。
+	if (InputMode == ERTSInputMode::Normal && Selector)
+	{
+		FInputActionValue Empty;
+		Selector->OnSelectionEnd(Empty);
+	}
+
+	if (!(CommandParamPicker->*StartFn)())
+	{
+		return false;
+	}
+	//停止命令点击即发送，没有拾取阶段
+	if (CommandParamPicker->IsPicking())
+	{
+		InputMode = ERTSInputMode::CommandParamPick;
+	}
+	return true;
+}
+
+bool URTSInputRouter::StartPickingPatrolParams()    { return BeginPickingParams(&URTSCommandParamPicker::StartPickingPatrol); }
+bool URTSInputRouter::StartPickingChaseParams()     { return BeginPickingParams(&URTSCommandParamPicker::StartPickingChase); }
+bool URTSInputRouter::StartPickingAttackParams()    { return BeginPickingParams(&URTSCommandParamPicker::StartPickingAttack); }
+bool URTSInputRouter::StartPickingReinforceParams() { return BeginPickingParams(&URTSCommandParamPicker::StartPickingReinforce); }
+bool URTSInputRouter::StartPickingScatterParams()   { return BeginPickingParams(&URTSCommandParamPicker::StartPickingScatter); }
+bool URTSInputRouter::StartPickingMoveParams()      { return BeginPickingParams(&URTSCommandParamPicker::StartPickingMove); }
+bool URTSInputRouter::StartPickingMoveAttackParams(){ return BeginPickingParams(&URTSCommandParamPicker::StartPickingMoveAttack); }
+bool URTSInputRouter::StartPickingStopParams()      { return BeginPickingParams(&URTSCommandParamPicker::StartPickingStop); }
+
+bool URTSInputRouter::StopPickingCommandParams()
+{
+	return CommandParamPicker && CommandParamPicker->StopPicking();
+}
+
+bool URTSInputRouter::IsPickingCommandParams() const
+{
+	return CommandParamPicker && CommandParamPicker->IsPicking();
+}
+
+EBehaviorState URTSInputRouter::GetPickingCommandType() const
+{
+	return CommandParamPicker ? CommandParamPicker->GetPickingCommandType() : EBehaviorState::Idle;
+}
+
+void URTSInputRouter::HandlePickerStateChanged(EBehaviorState CommandType)
+{
+	// 生成器结束拾取（完成或取消，指令类型回到 Idle）时恢复 Normal；开始拾取时本类已先行切到拾取状态。
+	if (CommandType == EBehaviorState::Idle)
+	{
+		if (Selector)
+		{
+			FInputActionValue Empty;
+			Selector->OnSelectionEnd(Empty);
+		}
+		InputMode = ERTSInputMode::Normal;
+	}
+	OnCommandParamPickingChanged.Broadcast(CommandType);
+}
+
+
 // 鼠标输入响应入口。左右键对称，各含按下 / 拖动 / 释放；每个入口内部按当前 InputMode
 // 直接分发给对应状态的处理器。
 
 void URTSInputRouter::HandleMouseLeftPressed(const FInputActionValue& Value)
 {
+	if (ARTSMinimalPlayerController* ctl = Cast<ARTSMinimalPlayerController>(GetPlayerController()))
+	{
+		if (ctl->IsCameraLockedToEntity())
+		{
+			ctl->HandleMouseLeftPressed(Value);
+			return;
+		}
+	}
+
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		if (ARTSMinimalPlayerController* ctl = Cast<ARTSMinimalPlayerController>(GetPlayerController()))
+	case ERTSInputMode::CommandParamPick:
+		if (CommandParamPicker)
 		{
-			if (ctl->IsCameraLockedToEntity())
-			{
-				ctl->HandleMouseLeftPressed(Value);
-				break;
-			}
+			CommandParamPicker->HandleLeftPressed();
 		}
-		HandleEntityManipulationLeftPressed(Value);
 		break;
-	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestLeftPressed(Value);
+	case ERTSInputMode::Normal:
+		if (Selector)
+		{
+			Selector->OnSelectionStart(Value);
+		}
+		break;
+	case ERTSInputMode::NavigationTest:	
+		if (NavigationTest)
+		{
+			NavigationTest->OnLeftPressed();
+		}
 		break;
 	default:
 		break;
@@ -433,21 +559,33 @@ void URTSInputRouter::HandleMouseLeftPressed(const FInputActionValue& Value)
 
 void URTSInputRouter::HandleMouseLeftTriggered(const FInputActionValue& Value)
 {
+	if (ARTSMinimalPlayerController* ctl = Cast<ARTSMinimalPlayerController>(GetPlayerController()))
+	{
+		if (ctl->IsCameraLockedToEntity())
+		{
+			ctl->HandleMouseLeftTriggered(Value);
+			return;
+		}
+	}
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		if (ARTSMinimalPlayerController* ctl = Cast<ARTSMinimalPlayerController>(GetPlayerController()))
+	case ERTSInputMode::CommandParamPick:
+		if (CommandParamPicker)
 		{
-			if (ctl->IsCameraLockedToEntity())
-			{
-				ctl->HandleMouseLeftTriggered(Value);
-				break;
-			}
+			CommandParamPicker->HandleLeftTriggered();
 		}
-		HandleEntityManipulationLeftTriggered(Value);
+		break;
+	case ERTSInputMode::Normal:
+		if (Selector)
+		{
+			Selector->OnUpdateSelection(Value);
+		}
 		break;
 	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestLeftTriggered(Value);
+		if (NavigationTest)
+		{
+			NavigationTest->OnLeftTriggered();
+		}
 		break;
 	default:
 		break;
@@ -456,21 +594,33 @@ void URTSInputRouter::HandleMouseLeftTriggered(const FInputActionValue& Value)
 
 void URTSInputRouter::HandleMouseLeftReleased(const FInputActionValue& Value)
 {
+	if (ARTSMinimalPlayerController* ctl = Cast<ARTSMinimalPlayerController>(GetPlayerController()))
+	{
+		if (ctl->IsCameraLockedToEntity())
+		{
+			ctl->HandleMouseLeftReleased(Value);
+			return;
+		}
+	}
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		if (ARTSMinimalPlayerController* ctl = Cast<ARTSMinimalPlayerController>(GetPlayerController()))
+	case ERTSInputMode::CommandParamPick:
+		if (CommandParamPicker)
 		{
-			if (ctl->IsCameraLockedToEntity())
-			{
-				ctl->HandleMouseLeftReleased(Value);
-				break;
-			}
+			CommandParamPicker->HandleLeftReleased();
 		}
-		HandleEntityManipulationLeftReleased(Value);
+		break;
+	case ERTSInputMode::Normal:
+		if (Selector)
+		{
+			Selector->OnSelectionEnd(Value);
+		}
 		break;
 	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestLeftReleased(Value);
+		if (NavigationTest)
+		{
+			NavigationTest->OnLeftReleased();
+		}
 		break;
 	default:
 		break;
@@ -481,11 +631,23 @@ void URTSInputRouter::HandleMouseRightPressed(const FInputActionValue& Value)
 {
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		HandleEntityManipulationRightPressed(Value);
+	case ERTSInputMode::CommandParamPick:
+		if (CommandParamPicker)
+		{
+			CommandParamPicker->HandleRightPressed();
+		}
+		break;
+	case ERTSInputMode::Normal:
+		if (Selector)
+		{
+			Selector->OnIssueCommand(Value);
+		}
 		break;
 	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestRightPressed(Value);
+		if (NavigationTest)
+		{
+			NavigationTest->OnRightPressed();
+		}
 		break;
 	default:
 		break;
@@ -496,11 +658,11 @@ void URTSInputRouter::HandleMouseRightTriggered(const FInputActionValue& Value)
 {
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		HandleEntityManipulationRightTriggered(Value);
+	case ERTSInputMode::CommandParamPick:
+		break;
+	case ERTSInputMode::Normal:
 		break;
 	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestRightTriggered(Value);
 		break;
 	default:
 		break;
@@ -511,114 +673,17 @@ void URTSInputRouter::HandleMouseRightReleased(const FInputActionValue& Value)
 {
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		HandleEntityManipulationRightReleased(Value);
+	case ERTSInputMode::CommandParamPick:
+		break;
+	case ERTSInputMode::Normal:
 		break;
 	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestRightReleased(Value);
 		break;
 	default:
 		break;
 	}
 }
 
-// ── 实体操纵状态：原样转发给 URTSSelector ───────────────────────────────────────────────────
-
-void URTSInputRouter::HandleEntityManipulationLeftPressed(const FInputActionValue& Value)
-{
-	if (Selector)
-	{
-		Selector->OnSelectionStart(Value);
-	}
-}
-
-void URTSInputRouter::HandleEntityManipulationLeftTriggered(const FInputActionValue& Value)
-{
-	if (Selector)
-	{
-		Selector->OnUpdateSelection(Value);
-	}
-}
-
-void URTSInputRouter::HandleEntityManipulationLeftReleased(const FInputActionValue& Value)
-{
-	if (Selector)
-	{
-		Selector->OnSelectionEnd(Value);
-	}
-}
-
-void URTSInputRouter::HandleEntityManipulationRightPressed(const FInputActionValue& Value)
-{
-	if (Selector)
-	{
-		Selector->OnIssueCommand(Value);
-	}
-}
-
-void URTSInputRouter::HandleEntityManipulationRightTriggered(const FInputActionValue& Value)
-{
-	(void)Value;
-	// 实体操纵状态下右键暂无拖动语义。
-}
-
-void URTSInputRouter::HandleEntityManipulationRightReleased(const FInputActionValue& Value)
-{
-	(void)Value;
-	// 实体操纵状态下右键暂无释放语义。
-}
-
-// ── 导航测试状态：转发给 URTSNavigationTestComponent ────────────────────────────────────────
-//
-// 具体的录入状态机与通路检查都在导航测试组件里；router 只负责把输入转过去。
-
-void URTSInputRouter::HandleNavigationTestLeftPressed(const FInputActionValue& Value)
-{
-	(void)Value;
-	if (NavigationTest)
-	{
-		NavigationTest->OnLeftPressed();
-	}
-}
-
-void URTSInputRouter::HandleNavigationTestLeftTriggered(const FInputActionValue& Value)
-{
-	(void)Value;
-	if (NavigationTest)
-	{
-		NavigationTest->OnLeftTriggered();
-	}
-}
-
-void URTSInputRouter::HandleNavigationTestLeftReleased(const FInputActionValue& Value)
-{
-	(void)Value;
-	if (NavigationTest)
-	{
-		NavigationTest->OnLeftReleased();
-	}
-}
-
-void URTSInputRouter::HandleNavigationTestRightPressed(const FInputActionValue& Value)
-{
-	(void)Value;
-	if (NavigationTest)
-	{
-		NavigationTest->OnRightPressed();
-	}
-}
-
-void URTSInputRouter::HandleNavigationTestRightTriggered(const FInputActionValue& Value)
-{
-	(void)Value;
-	// 导航测试状态下右键暂无拖动语义。
-}
-
-void URTSInputRouter::HandleNavigationTestRightReleased(const FInputActionValue& Value)
-{
-	(void)Value;
-	// 导航测试状态下右键暂无释放语义（关闭在按下时已完成）。
-}
 
 // ── Slate 预处理器事件的按状态分发 ──────────────────────────────────────────────────────────
 //
@@ -635,11 +700,19 @@ void URTSInputRouter::HandlePointerMoved()
 	}
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		HandleEntityManipulationPointerMoved();
+	case ERTSInputMode::CommandParamPick:
+		if (CommandParamPicker)
+		{
+			CommandParamPicker->HandlePointerMoved();
+		}
+		break;
+	case ERTSInputMode::Normal:
+		if (Selector)
+		{
+			Selector->HandlePointerMoved();
+		}
 		break;
 	case ERTSInputMode::NavigationTest:
-		HandleNavigationTestPointerMoved();
 		break;
 	default:
 		break;
@@ -658,29 +731,21 @@ bool URTSInputRouter::HandleKeyDown(FKey key, bool isShiftDown, bool isCtrlDown,
 
 	switch (InputMode)
 	{
-	case ERTSInputMode::EntityManipulation:
-		return HandleEntityManipulationCycleGroup(key, isShiftDown, isCtrlDown, isAltDown, isCommandDown,bIsRepeat);
+	case ERTSInputMode::CommandParamPick:
+		if (CommandParamPicker)
+		{
+			return CommandParamPicker->HandleKeyDown(key, bIsRepeat);
+		}
+	case ERTSInputMode::Normal:
+		return HandleNormalKeyDown(key, isShiftDown, isCtrlDown, isAltDown, isCommandDown,bIsRepeat);
 	case ERTSInputMode::NavigationTest:
-		return HandleNavigationTestCycleGroup(bIsRepeat);
 	default:
 		return false;
 	}
 }
 
-void URTSInputRouter::HandleEntityManipulationPointerMoved()
-{
-	if (Selector)
-	{
-		Selector->HandlePointerMoved();
-	}
-}
 
-void URTSInputRouter::HandleNavigationTestPointerMoved()
-{
-	// 导航测试状态下暂无鼠标移动语义。
-}
-
-bool URTSInputRouter::HandleEntityManipulationCycleGroup(FKey key, bool isShiftDown, bool isCtrlDown, bool isAltDown, bool isCommandDown, bool bIsRepeat)
+bool URTSInputRouter::HandleNormalKeyDown(FKey key, bool isShiftDown, bool isCtrlDown, bool isAltDown, bool isCommandDown, bool bIsRepeat)
 {
 	if (key != EKeys::Tab || isShiftDown || isCtrlDown || isAltDown || isCommandDown)
 	{
@@ -701,12 +766,6 @@ bool URTSInputRouter::HandleEntityManipulationCycleGroup(FKey key, bool isShiftD
 	return false;
 }
 
-bool URTSInputRouter::HandleNavigationTestCycleGroup(bool bIsRepeat)
-{
-	(void)bIsRepeat;
-	// 导航测试状态不接管 Tab，交还 Slate 的默认焦点导航。
-	return false;
-}
 
 void URTSInputRouter::BindInputMappingContext()
 {

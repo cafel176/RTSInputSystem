@@ -3,6 +3,7 @@
 #pragma once
 
 #include <CoreMinimal.h>
+#include "MassBattleEnums.h"
 #include "InputAction.h"
 #include "InputMappingContext.h"
 #include "Components/ActorComponent.h"
@@ -12,21 +13,27 @@ class APlayerController;
 class FRTSSelectorInputProcessor;
 class IInputProcessor;
 class UInputComponent;
+class URTSCommandParamPicker;
 class URTSNavigationTestComponent;
 class URTSSelector;
 
 /**
  * 输入分发状态。当前鼠标左右键的响应按这个状态决定转发给谁。
  *
- *   - EntityManipulation（实体操纵）：转发给 URTSSelector，走原有的框选 / 右键命令逻辑。
+ *   - Normal（实体操纵）：转发给 URTSSelector，走原有的框选 / 右键命令逻辑。
  *   - NavigationTest（导航测试）：预留给导航测试交互，响应代码暂留空。
+ *   - CommandParamPick（指令参数拾取）：鼠标/键盘全部转发给 URTSCommandParamPicker。
  */
 UENUM(BlueprintType)
 enum class ERTSInputMode : uint8
 {
-	EntityManipulation UMETA(DisplayName = "实体操纵"),
-	NavigationTest     UMETA(DisplayName = "导航测试")
+	Normal UMETA(DisplayName = "实体操纵"),
+	NavigationTest     UMETA(DisplayName = "导航测试"),
+	CommandParamPick   UMETA(DisplayName = "指令参数拾取")
 };
+
+/** 当前正在拾取参数的指令类型变化时广播（开始拾取时带指令类型，结束/取消时为 Idle）。 */
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnRTSCommandParamPickingChanged, EBehaviorState, CommandType);
 
 /**
  * RTS 输入的注册与路由层。
@@ -111,6 +118,62 @@ public:
 	UFUNCTION(BlueprintPure, Category = "RTS Input")
 	bool IsNavigationTestActive() const;
 
+	// ── 指令参数拾取（权威入口） ─────────────────────────────────────────────────────────────
+	//
+	// 拾取状态下，本类把鼠标左右键、鼠标移动与键盘按键全部转发给指令生成器
+	// URTSCommandParamPicker，不再走 Normal 状态的选择 / 命令逻辑。
+	// 生成器的每个输入接口返回 bool：true 表示仍在拾取，false 表示拾取完毕或取消，
+	// 此时本类自动恢复为 Normal。
+
+	/** 开始拾取巡逻指令参数。返回 false 表示无法开始（例如已在拾取中）。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingPatrolParams();
+
+	/** 开始拾取追击指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingChaseParams();
+
+	/** 开始拾取攻击指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingAttackParams();
+
+	/** 开始拾取支援指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingReinforceParams();
+
+	/** 开始拾取散开指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingScatterParams();
+
+	/** 开始拾取机动指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingMoveParams();
+
+	/** 开始拾取机动攻击指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingMoveAttackParams();
+
+	/** 开始拾取停止指令参数。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StartPickingStopParams();
+
+	/** 停止（取消）指令参数拾取，恢复 Normal 状态。不在拾取时返回 false。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool StopPickingCommandParams();
+
+	UFUNCTION(BlueprintPure, Category = "RTS Input|Command Picker")
+	bool IsPickingCommandParams() const;
+
+	UFUNCTION(BlueprintPure, Category = "RTS Input|Command Picker")
+	EBehaviorState GetPickingCommandType() const;
+
+	/** 当前正在拾取参数的指令类型变化时广播。 */
+	UPROPERTY(BlueprintAssignable, Category = "RTS Input|Command Picker")
+	FOnRTSCommandParamPickingChanged OnCommandParamPickingChanged;
+
+	/** 本组件托管的指令生成器；尚未创建时为 null。 */
+	URTSCommandParamPicker* GetCommandParamPicker() const;
+
 	// ── 输入动作与映射上下文（原本挂在 URTSSelector 上，随输入职责一起搬到这里） ──────────────
 
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "RTSCamera - Inputs")
@@ -138,6 +201,12 @@ private:
 
 	/** 幂等地创建并注册 URTSNavigationTestComponent 到本组件的 Owner 上（同 EnsureSelector 的规矩）。 */
 	void EnsureNavigationTest();
+
+	/** 幂等地创建并注册 URTSCommandParamPicker 到本组件的 Owner 上（同 EnsureSelector 的规矩）。 */
+	void EnsureCommandParamPicker();
+
+	/** 统一的开始拾取入口：确保生成器存在并调用对应 Start 接口；失败返回 false。 */
+	bool BeginPickingParams(bool (URTSCommandParamPicker::*StartFn)());
 
 	/**
 	 * 幂等地解析并缓存宿主 PlayerController（= Owner）。
@@ -171,37 +240,12 @@ private:
 	void HandleMouseRightTriggered(const FInputActionValue& Value);
 	void HandleMouseRightReleased(const FInputActionValue& Value);
 
-	/** 实体操纵状态下的响应：原样转发给 URTSSelector。 */
-	void HandleEntityManipulationLeftPressed(const FInputActionValue& Value);
-	void HandleEntityManipulationLeftTriggered(const FInputActionValue& Value);
-	void HandleEntityManipulationLeftReleased(const FInputActionValue& Value);
-	void HandleEntityManipulationRightPressed(const FInputActionValue& Value);
-	void HandleEntityManipulationRightTriggered(const FInputActionValue& Value);
-	void HandleEntityManipulationRightReleased(const FInputActionValue& Value);
-
-	/** 导航测试状态下的响应：暂留空（占位）。 */
-	void HandleNavigationTestLeftPressed(const FInputActionValue& Value);
-	void HandleNavigationTestLeftTriggered(const FInputActionValue& Value);
-	void HandleNavigationTestLeftReleased(const FInputActionValue& Value);
-	void HandleNavigationTestRightPressed(const FInputActionValue& Value);
-	void HandleNavigationTestRightTriggered(const FInputActionValue& Value);
-	void HandleNavigationTestRightReleased(const FInputActionValue& Value);
-
-	// ── Slate 预处理器事件的按状态分发目标 ──────────────────────────────────────────────────
-	//
-	// 与上面的鼠标左右键处理同构：每个入口内部按 ERTSInputMode 分发给对应状态的处理函数。
-
-	/** 实体操纵状态下的鼠标移动：转发给 selector 的 HandlePointerMoved()。 */
-	void HandleEntityManipulationPointerMoved();
-
-	/** 导航测试状态下的鼠标移动：暂留空（占位）。 */
-	void HandleNavigationTestPointerMoved();
-
 	/** 实体操纵状态下的 Tab：转发给选择子系统的 CycleGroup 并消费。 */
-	bool HandleEntityManipulationCycleGroup(FKey key, bool isShiftDown, bool isCtrlDown, bool isAltDown, bool isCommandDown, bool bIsRepeat);
+	bool HandleNormalKeyDown(FKey key, bool isShiftDown, bool isCtrlDown, bool isAltDown, bool isCommandDown, bool bIsRepeat);
 
-	/** 导航测试状态下的 Tab：不消费，交还 Slate。 */
-	bool HandleNavigationTestCycleGroup(bool bIsRepeat);
+	/** 生成器拾取状态变化时同步本类的 InputMode（生成器结束 → Normal）。 */
+	UFUNCTION()
+	void HandlePickerStateChanged(EBehaviorState CommandType);
 
 private:
 	/** 本组件创建并托管的 selector。Owner 是 PlayerController，所以外部 FindComponentByClass 仍可发现它。 */
@@ -212,6 +256,10 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<URTSNavigationTestComponent> NavigationTest;
 
+	/** 本组件创建并托管的指令生成器（同样注册在 Owner 上）。 */
+	UPROPERTY(Transient)
+	TObjectPtr<URTSCommandParamPicker> CommandParamPicker;
+
 	UPROPERTY(Transient)
 	TObjectPtr<class UInputComponent> ControlGroupInputComponent;
 
@@ -220,5 +268,5 @@ private:
 	TSharedPtr<IInputProcessor> SelectionInputProcessor;
 
 	/** 当前输入状态。默认进入实体操纵（与拆分前行为一致）。 */
-	ERTSInputMode InputMode = ERTSInputMode::EntityManipulation;
+	ERTSInputMode InputMode = ERTSInputMode::Normal;
 };
