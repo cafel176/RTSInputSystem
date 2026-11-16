@@ -54,6 +54,15 @@ void URTSCommandParamPicker::TickComponent(
 			break;
 		}
 	}
+	m_LastCheckTime += DeltaTime;
+	if (m_LastCheckTime > 1)
+	{
+		m_LastCheckTime = 0;
+		if (GetSelectedEntities().IsEmpty())
+		{
+			EndPick(false);
+		}
+	}
 }
 
 void URTSCommandParamPicker::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -68,8 +77,9 @@ void URTSCommandParamPicker::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 {
-	if (bPicking)
+	if (bPicking && CommandType == PickingCommandType)
 	{
+		EndPick(false);
 		return false;
 	}
 
@@ -112,6 +122,9 @@ bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 	}
 
 	OnPickingStateChanged.Broadcast(PickingCommandType);
+
+	ClearPreview();
+
 	return true;
 }
 

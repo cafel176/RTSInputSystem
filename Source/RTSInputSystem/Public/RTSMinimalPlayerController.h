@@ -35,13 +35,13 @@ public:
 	//
 	// 这两个接口转发给 RTSInputRouter，由它统一维护输入模式与导航测试组件的一致性。
 
-	/** 开启导航测试：鼠标输入转入导航测试逻辑（录起终点、检查通路）。 */
+	/** 开启导航测试：鼠标输入转入导航测试逻辑（录起终点、检查通路）。Source 是调用来源标识（细节面板按钮：0=引擎，1=插件），目前只透传暂不参与逻辑。 */
 	UFUNCTION(BlueprintCallable, Category = "RTS Input|Navigation Test")
-	void SetNavigationTestActive(bool bActive);
+	void SetNavigationTestActive(bool bActive, int32 Source = 0);
 
 	/** 开则关、关则开。 */
 	UFUNCTION(BlueprintCallable, Category = "RTS Input|Navigation Test")
-	void ToggleNavigationTest();
+	void ToggleNavigationTest(int32 Source = 0);
 
 	UFUNCTION(BlueprintPure, Category = "RTS Input|Navigation Test")
 	bool IsNavigationTestActive() const;

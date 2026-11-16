@@ -366,4 +366,7 @@ private:
 
 	/** 预览线批 id（导出为静态函数避免依赖实例地址，参照导航测试的做法）。 */
 	static uint32 PreviewBatchIdCounter;
+
+	//所选实体有效性检查
+	float m_LastCheckTime = 0;
 };

@@ -108,12 +108,15 @@ public:
 	//
 	// InputMode 与本 router 托管的 URTSNavigationTestComponent 必须同步，所以开关统一从这里走：
 	// 置状态的同时 Start/Stop 组件。PlayerController 与细节面板都调这里。
+	//
+	// Source 是调用来源标识（细节面板按钮：0=引擎，1=插件），目前只透传暂不参与逻辑，
+	// 用于区分这次开关/激活来自哪个入口。
 
 	UFUNCTION(BlueprintCallable, Category = "RTS Input")
-	void SetNavigationTestActive(bool bActive);
+	void SetNavigationTestActive(bool bActive, int32 Source = 0);
 
 	UFUNCTION(BlueprintCallable, Category = "RTS Input")
-	void ToggleNavigationTest();
+	void ToggleNavigationTest(int32 Source = 0);
 
 	UFUNCTION(BlueprintPure, Category = "RTS Input")
 	bool IsNavigationTestActive() const;

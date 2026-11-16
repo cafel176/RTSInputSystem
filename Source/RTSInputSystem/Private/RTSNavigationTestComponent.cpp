@@ -5,6 +5,7 @@
 #include "RTSInputRouter.h"
 #include "NavigationSystem.h"
 #include "NavMesh/RecastNavMesh.h"
+#include "FlowField.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
@@ -35,9 +36,10 @@ APlayerController* URTSNavigationTestComponent::GetPlayerController() const
 // 开关
 //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
 
-void URTSNavigationTestComponent::StartNavigationTest()
+void URTSNavigationTestComponent::StartNavigationTest(int32 Source)
 {
 	bIsActive = true;
+	ActiveSource = Source;
 	ResetRecordedPoints();
 	RebuildDebugDraw();
 }
@@ -45,19 +47,25 @@ void URTSNavigationTestComponent::StartNavigationTest()
 void URTSNavigationTestComponent::StopNavigationTest()
 {
 	bIsActive = false;
+	ActiveSource = -1;
 	ResetRecordedPoints();
 	ClearDebugDraw();
 }
 
-void URTSNavigationTestComponent::ToggleNavigationTest()
+void URTSNavigationTestComponent::ToggleNavigationTest(int32 Source)
 {
 	if (bIsActive)
 	{
-		StopNavigationTest();
+		if (Source != ActiveSource)
+		{
+			StartNavigationTest(Source);
+		}
+		else
+			StopNavigationTest();
 	}
 	else
 	{
-		StartNavigationTest();
+		StartNavigationTest(Source);
 	}
 }
 
@@ -193,7 +201,15 @@ void URTSNavigationTestComponent::OnLeftReleased()
 			EndLocation = CursorWorld;
 		}
 		RebuildDebugDraw();
-		RunNavigationChecks();
+		// 按激活来源分发：0=引擎（逐 RecastNavMesh 查），1=插件（走项目右键移动同源的流场接口）。
+		if (ActiveSource == 1)
+		{
+			RunNavigationChecks_plugin();
+		}
+		else
+		{
+			RunNavigationChecks();
+		}
 		return;
 	}
 
@@ -206,7 +222,14 @@ void URTSNavigationTestComponent::OnLeftReleased()
 			EndLocation = CursorWorld;
 			bHasEnd = true;
 			RebuildDebugDraw();
-			RunNavigationChecks();
+			if (ActiveSource == 1)
+			{
+				RunNavigationChecks_plugin();
+			}
+			else
+			{
+				RunNavigationChecks();
+			}
 		}
 	}
 }
@@ -338,6 +361,73 @@ void URTSNavigationTestComponent::RunNavigationChecks()
 	if (MeshCount == 0)
 	{
 		OnNavigationTestResult.Broadcast(TEXT("(无 RecastNavMesh)"), false);
+	}
+
+	RebuildDebugDraw();
+}
+
+void URTSNavigationTestComponent::RunNavigationChecks_plugin()
+{
+	// 与引擎版（RunNavigationChecks）的差异：引擎版直接对每张 RecastNavMesh 做 FindPathSync，
+	// 而本项目右键点击地面移动士兵的接口调用链是
+	//   URTSCommandSubsystem::IssueMoveTo → AgentsMoveTo 任务 → MassBattleAgentMoveProcessor
+	//   → FNavigation::FlowFieldToUsePtr->FindPath(...)（AFlowField::FindPath 内部再按
+	//     GenerationMode 分派到 NavMesh 的 FindPathNavMesh 或 Grid 的 FindPathAStar）
+	// 所以「士兵实际走哪条路线」的权威答案在场景里的流场 Actor 上，而不是 NavMesh 上。
+	// 本函数按同样的接口（AFlowField::FindPath）逐个流场求值，把结果沿用引擎版的
+	// 广播（OnNavigationTestResult，NavMeshName 字段这里放流场 Actor 名）与渲染数据。
+
+	CheckResults.Reset();
+
+	if (!bHasStart || !bHasEnd)
+	{
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	// 一次性 scratch context：FindPathAStar 的复用缓存（见 FFlowfieldScratchContext）。
+	FFlowfieldScratchContext ScratchContext;
+
+	int32 FieldCount = 0;
+	for (TActorIterator<AFlowField> It(World); It; ++It)
+	{
+		AFlowField* Field = *It;
+		if (!Field || Field->GenerationMode == EFlowFieldMode::Grid)
+		{
+			continue;
+		}
+		++FieldCount;
+
+		TArray<FVector> PathPoints;
+		// 与右键移动同源：先按 A→B 查；不通则交换起终点再查一次（上楼/远距导航时
+		// A→B 与 B→A 可能不对称，与引擎版 RunNavigationChecks 的同一处理保持一致）。
+		bool bHasPath = Field->FindPath(StartLocation, EndLocation, PathPoints, ScratchContext);
+		if (!bHasPath)
+		{
+			PathPoints.Reset();
+			bHasPath = Field->FindPath(EndLocation, StartLocation, PathPoints, ScratchContext);
+		}
+
+		FNavMeshCheckResult CheckResult;
+		CheckResult.MeshName = Field->GetActorNameOrLabel();
+		CheckResult.bHasPath = bHasPath;
+		if (bHasPath)
+		{
+			CheckResult.PathPoints = MoveTemp(PathPoints);
+		}
+		CheckResults.Add(MoveTemp(CheckResult));
+
+		OnNavigationTestResult.Broadcast(Field->GetActorNameOrLabel(), bHasPath);
+	}
+
+	if (FieldCount == 0)
+	{
+		OnNavigationTestResult.Broadcast(TEXT("(无 AFlowField)"), false);
 	}
 
 	RebuildDebugDraw();

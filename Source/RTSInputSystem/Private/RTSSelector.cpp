@@ -1602,6 +1602,12 @@ void URTSSelector::OnSelectionStart(const FInputActionValue& Value)
 		return;
 	}
 
+	// 左键双击：选中所有与当前首个选中单位同类型（同 TypeKey）的实体。
+	if (TryHandleDoubleClickSelection())
+	{
+		return;
+	}
+
 	SelectionStart = MousePosition;
 	SelectionEnd = MousePosition;
 	bIsSelecting = true;
@@ -1610,6 +1616,59 @@ void URTSSelector::OnSelectionStart(const FInputActionValue& Value)
 	{
 		HUD->BeginSelection(MousePosition);
 	}
+}
+
+bool URTSSelector::TryHandleDoubleClickSelection()
+{
+	if (!PlayerController || !PlayerController->GetLocalPlayer()
+		|| UMassBattleInputFuncLib::IsMouseOverUI())
+	{
+		return false;
+	}
+
+	FVector2D MousePosition = FVector2D::ZeroVector;
+	if (!PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y))
+	{
+		return false;
+	}
+
+	const double CurrentTime = GetWorld() ? GetWorld()->GetRealTimeSeconds() : 0.0;
+	// 与控制组双击一致的时间窗（项目设置里沿用 ControlGroupDoubleTapTime）。
+	const URTSInputPanelSettings* Settings = GetDefault<URTSInputPanelSettings>();
+	const double DoubleClickTime = Settings ? FMath::Max(0.1f, Settings->ControlGroupDoubleTapTime) : 0.3;
+	const bool bDoubleClick =
+		CurrentTime - LastLeftClickTime <= DoubleClickTime
+		&& FVector2D::Distance(MousePosition, LastLeftClickScreenPosition) <= 8.0;
+	LastLeftClickTime = CurrentTime;
+	LastLeftClickScreenPosition = MousePosition;
+	if (!bDoubleClick)
+	{
+		return false;
+	}
+
+	// 双击不再产生拖框：本次点击直接结束。
+	bIsSelecting = false;
+	if (IsValid(HUD))
+	{
+		HUD->EndSelection();
+	}
+
+	URTSSelectionSubsystem* Selection =
+		PlayerController->GetLocalPlayer()->GetSubsystem<URTSSelectionSubsystem>();
+	if (!Selection)
+	{
+		return true;
+	}
+
+	const FString TypeKey = Selection->GetSelectedUnitsTypeKey();
+	if (!TypeKey.IsEmpty())
+	{
+		const int32 SelectedCount = Selection->SelectAllUnitsOfTypeKey(TypeKey);
+		UE_LOG(LogTemp, Log,
+			TEXT("[RTSSelector] Double-click selected %d units of type %s."),
+			SelectedCount, *TypeKey);
+	}
+	return true;
 }
 
 bool URTSSelector::IssuePendingTargetingCommand(const FHitResult& Hit)

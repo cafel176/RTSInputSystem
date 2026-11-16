@@ -407,8 +407,11 @@ void URTSInputRouter::SetInputMode(ERTSInputMode NewMode)
 	InputMode = NewMode;
 }
 
-void URTSInputRouter::SetNavigationTestActive(bool bActive)
+void URTSInputRouter::SetNavigationTestActive(bool bActive, int32 Source)
 {
+	// Source 是调用来源标识（细节面板按钮：0=引擎，1=插件），目前只透传暂不参与逻辑。
+	(void)Source;
+
 	EnsureNavigationTest();
 
 	const ERTSInputMode NewMode = bActive
@@ -424,7 +427,7 @@ void URTSInputRouter::SetNavigationTestActive(bool bActive)
 		NavigationTest->SetOwningRouter(this);
 		if (bActive)
 		{
-			NavigationTest->StartNavigationTest();
+			NavigationTest->StartNavigationTest(Source);
 		}
 		else
 		{
@@ -433,9 +436,25 @@ void URTSInputRouter::SetNavigationTestActive(bool bActive)
 	}
 }
 
-void URTSInputRouter::ToggleNavigationTest()
+void URTSInputRouter::ToggleNavigationTest(int32 Source)
 {
-	SetNavigationTestActive(!IsNavigationTestActive());
+	(void)Source;
+
+	EnsureNavigationTest();
+
+	if (NavigationTest)
+	{
+		NavigationTest->SetOwningRouter(this);
+		NavigationTest->ToggleNavigationTest(Source);
+
+		const ERTSInputMode NewMode = NavigationTest->IsNavigationTestActive()
+			? ERTSInputMode::NavigationTest
+			: ERTSInputMode::Normal;
+
+		// 先切换输入模式（它会负责把进行中的 selector 手势收尾），再驱动组件起停，
+		// 这样两边的开关始终一致。
+		SetInputMode(NewMode);
+	}
 }
 
 bool URTSInputRouter::IsNavigationTestActive() const
@@ -454,7 +473,11 @@ bool URTSInputRouter::BeginPickingParams(bool (URTSCommandParamPicker::*StartFn)
 		return false;
 	}
 	EnsureCommandParamPicker();
-	if (!CommandParamPicker || InputMode != ERTSInputMode::Normal)
+	if (!CommandParamPicker)
+	{
+		return false;
+	}
+	if (InputMode != ERTSInputMode::CommandParamPick && InputMode != ERTSInputMode::Normal)
 	{
 		return false;
 	}

@@ -192,6 +192,10 @@ private:
 
 	bool bIsSelecting;
 	bool bSkipCurrentSelectionClick = false;
+	// 左键双击检测：双击时选中所有同类型（同 TypeKey）实体。
+	double LastLeftClickTime = -1.0;
+	FVector2D LastLeftClickScreenPosition = FVector2D::ZeroVector;
+	bool TryHandleDoubleClickSelection();
 	bool bIsHashGridSelecting = false;
 	ERTSCommandTargetType PendingTargetType = ERTSCommandTargetType::Location;
 	FVector2D ActiveHashGridFootprintCells = FVector2D::ZeroVector;

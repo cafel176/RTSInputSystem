@@ -2636,6 +2636,105 @@ void URTSSelectionSubsystem::SelectGroup(const FString& GroupKey)
 	SetSelectedUnits(NewActors, NewEntities, ERTSSelectionModifier::Replace);
 }
 
+FString URTSSelectionSubsystem::GetSelectedUnitsTypeKey() const
+{
+	if (!SelectedEntities.IsEmpty())
+	{
+		return CreateUnitDataFromEntity(SelectedEntities[0]).TypeKey;
+	}
+	if (!SelectedActors.IsEmpty())
+	{
+		return CreateUnitDataFromActor(SelectedActors[0]).TypeKey;
+	}
+	return FString();
+}
+
+int32 URTSSelectionSubsystem::SelectAllUnitsOfTypeKey(
+	const FString& TypeKey,
+	ERTSSelectionModifier Modifier)
+{
+	if (TypeKey.IsEmpty())
+	{
+		return 0;
+	}
+
+	const URTSInputPanelSettings* Settings = RTSUnitTypeProtocol::GetSettings();
+	const FRTSSelectionQuery Query;
+	TArray<AActor*> Actors;
+	TArray<FEntityHandle> Entities;
+
+	if (Query.bIncludeMassEntities)
+	{
+		FEntityQuery EntityQuery;
+		EntityQuery.All<FTeam, FSubType>();
+		const TArray<FEntityHandle> Candidates = UMassAPIFuncLib::GetMatchingEntities(this, EntityQuery);
+
+		UWorld* World = GetWorld();
+		UMassEntitySubsystem* MassSubsystem = World ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
+		FMassEntityManager* EntityManager = MassSubsystem ? &MassSubsystem->GetMutableEntityManager() : nullptr;
+		for (const FEntityHandle& Handle : Candidates)
+		{
+			if (!IsEntityControllable(Handle) || !EntityManager)
+			{
+				continue;
+			}
+
+			const FMassEntityHandle NativeHandle(Handle.Index, Handle.Serial);
+			const FSubType* SubType = EntityManager->GetFragmentDataPtr<FSubType>(NativeHandle);
+			if (!SubType)
+			{
+				continue;
+			}
+
+			const FRTSMassUnitTypeProtocol* Protocol = FindMassUnitTypeProtocolForEntity(
+				Settings, *EntityManager, NativeHandle, SubType->Index);
+			if (GetMassProtocolTypeKey(Protocol, SubType->Index) == TypeKey)
+			{
+				Entities.Add(Handle);
+			}
+		}
+	}
+
+	if (Query.bIncludeActorUnits)
+	{
+		UWorld* World = GetWorld();
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			AActor* Actor = *It;
+			URTSSelectable* Selectable = Actor ? Actor->FindComponentByClass<URTSSelectable>() : nullptr;
+			if (!Selectable || !IsActorControllable(Actor))
+			{
+				continue;
+			}
+
+			// 与视觉代理关联的 Actor 已由上面的 Mass 实体覆盖。
+			if (Query.bIncludeMassEntities)
+			{
+				if (const UMassBattleAgentComponent* MassAgent = Actor->FindComponentByClass<UMassBattleAgentComponent>())
+				{
+					if (MassAgent->GetEntityHandle().IsSet())
+					{
+						continue;
+					}
+				}
+			}
+
+			if (GetActorGroupKey(Actor) == TypeKey)
+			{
+				Actors.Add(Actor);
+			}
+		}
+	}
+
+	if (Actors.IsEmpty() && Entities.IsEmpty() && Modifier != ERTSSelectionModifier::Replace)
+	{
+		return 0;
+	}
+
+	SetSelectedUnits(Actors, Entities, Modifier);
+	return Actors.Num() + Entities.Num();
+}
+
 FRTSUnitData URTSSelectionSubsystem::CreateUnitDataFromActor(AActor* Actor) const
 {
 	FRTSUnitData Data;

@@ -47,17 +47,24 @@ public:
 	// ── 开关 ────────────────────────────────────────────────────────────────────────────────
 
 	UFUNCTION(BlueprintCallable, Category = "RTS Navigation Test")
-	void StartNavigationTest();
+	void StartNavigationTest(int32 Source = 0);
 
 	UFUNCTION(BlueprintCallable, Category = "RTS Navigation Test")
 	void StopNavigationTest();
 
-	/** 开则关、关则开。细节面板的导航测试按钮走这条。 */
+	/** 开则关、关则开。细节面板的导航测试按钮走这条。Source 是按钮来源标识（0=引擎，1=插件），目前只透传暂不参与逻辑。 */
 	UFUNCTION(BlueprintCallable, Category = "RTS Navigation Test")
-	void ToggleNavigationTest();
+	void ToggleNavigationTest(int32 Source = 0);
 
 	UFUNCTION(BlueprintPure, Category = "RTS Navigation Test")
 	bool IsNavigationTestActive() const { return bIsActive; }
+
+	/**
+	 * 当前激活来源标识（细节面板按钮：0=引擎，1=插件）；未激活时返回 -1。
+	 * 由开启时的 StartNavigationTest(Source) 记录，关闭时清掉。
+	 */
+	UFUNCTION(BlueprintPure, Category = "RTS Navigation Test")
+	int32 GetActiveSource() const { return bIsActive ? ActiveSource : -1; }
 
 	/**
 	 * 绑定宿主 router。右键关闭时组件通过它把「导航测试」状态一起退掉——输入模式归 router 所有，
@@ -86,6 +93,7 @@ private:
 
 	/** 对场景里所有 RecastNavMesh 各做一次通路检查，逐张广播结果。 */
 	void RunNavigationChecks();
+	void RunNavigationChecks_plugin();
 
 	/** 清空起点/终点与当前录入手势（不清渲染批次）。 */
 	void ResetRecordedPoints();
@@ -109,6 +117,9 @@ private:
 
 	/** 是否处于导航测试状态。 */
 	bool bIsActive = false;
+
+	/** 当前激活来源标识（0=引擎，1=插件），由 StartNavigationTest(Source) 记录，关闭时清为 -1。 */
+	int32 ActiveSource = -1;
 
 	/** 左键是否处于按下（录入手势进行中）。 */
 	bool bLeftPressed = false;

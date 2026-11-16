@@ -28,19 +28,19 @@ void ARTSMinimalPlayerController::RelayPickingChanged(EBehaviorState CommandType
 	OnCommandParamPickingChanged.Broadcast(CommandType);
 }
 
-void ARTSMinimalPlayerController::SetNavigationTestActive(bool bActive)
+void ARTSMinimalPlayerController::SetNavigationTestActive(bool bActive, int32 Source)
 {
 	if (RTSInputRouter)
 	{
-		RTSInputRouter->SetNavigationTestActive(bActive);
+		RTSInputRouter->SetNavigationTestActive(bActive, Source);
 	}
 }
 
-void ARTSMinimalPlayerController::ToggleNavigationTest()
+void ARTSMinimalPlayerController::ToggleNavigationTest(int32 Source)
 {
 	if (RTSInputRouter)
 	{
-		RTSInputRouter->ToggleNavigationTest();
+		RTSInputRouter->ToggleNavigationTest(Source);
 	}
 }
 
