@@ -65,7 +65,7 @@ public:
 		ERTSMoveNavigationScale NavigationScale = ERTSMoveNavigationScale::Auto,
 		const FRTSCommandTasksPrepared& TasksPrepared = {},
 		bool bTargetBehaviorsCanInterrupt = false, float AcceptanceRadiusOverride = 0.0f,
-		bool* bNavigationRejected = nullptr);
+		bool* bNavigationRejected = nullptr, bool bAbsolutePos = false,bool bLoop = false);
 
 	/** Returns the common live order for the supplied Mass selection. Mixed orders return an empty tag. */
 	FGameplayTag GetActiveCommandTag(const TArray<FEntityHandle>& Entities) const;
@@ -75,6 +75,8 @@ public:
 	{
 		OnNavigationRequested.Broadcast(NewGrid, Context);
 	}
+
+	static void ClearQueuedLocationCommands_S(UObject* WorldContext, const TArray<FEntityHandle>& Entities);
 
 protected:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
@@ -86,6 +88,8 @@ private:
 		FGameplayTag Tag;
 		FVector Location = FVector::ZeroVector;
 		bool bCanInterrupt = false;
+		bool bAbsolutePos = false;
+		bool bLoop = false;
 		ERTSMoveNavigationScale NavigationScale =
 			ERTSMoveNavigationScale::Auto;
 	};
@@ -122,7 +126,8 @@ private:
 		const TArray<FEntityHandle>& SelectedEntities,
 		const FVector& Location,
 		bool bCanInterrupt,
-		ERTSMoveNavigationScale NavigationScale);
+		ERTSMoveNavigationScale NavigationScale,
+		bool bAbsolutePos = false , bool bLoop = false);
 	void ClearQueuedLocationCommands(const TArray<FEntityHandle>& Entities);
 	void AdvanceQueuedLocationCommands(const TArray<FEntityHandle>& Entities);
 
@@ -139,7 +144,7 @@ private:
 		bool bCanInterrupt,
 		ERTSMoveNavigationScale NavigationScale,
 		const FRTSCommandTasksPrepared& TasksPrepared = {}, float AcceptanceRadiusOverride = 0.0f,
-		bool* bNavigationRejected = nullptr);
+		bool* bNavigationRejected = nullptr,bool bAbsolutePos = false);
 	static bool IssueAttackTarget(UObject* WorldContext,
 		const TArray<FEntityHandle>& SelectedEntities, FEntityHandle TargetHandle,
 		const FRTSCommandTasksPrepared& TasksPrepared, bool bTargetBehaviorsCanInterrupt);

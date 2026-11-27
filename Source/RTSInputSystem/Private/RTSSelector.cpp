@@ -965,6 +965,26 @@ void URTSSelector::HandlePointerMoved()
 	}
 }
 
+void URTSSelector::HandleMouseRightPressed()
+{
+	PlayerController->GetMousePosition(RightPressPos.X,RightPressPos.Y);
+}
+
+void URTSSelector::HandleMouseRightReleased()
+{
+	FVector2D MousePosition = FVector2D::ZeroVector;
+	if (!PlayerController->GetMousePosition(
+		MousePosition.X,
+		MousePosition.Y))
+	{
+		return;
+	}
+	if ((RightPressPos - MousePosition).Length() < 5)
+	{
+		OnIssueCommand();
+	}
+}
+
 void URTSSelector::RefreshPointerWorldState(
 	const FVector2D& ScreenPosition)
 {
@@ -1431,7 +1451,7 @@ bool URTSSelector::ResolveSmartCommandHit(FHitResult& OutHit, bool& bOutHostileU
 	return false;
 }
 
-void URTSSelector::OnIssueCommand(const FInputActionValue& Value)
+void URTSSelector::OnIssueCommand()
 {
 	if (!UMassBattleGlobalVarFunctionLibrary::GetCanAcceptOrder(this)) return;
 	if (UMassBattleInputFuncLib::IsMouseOverUI()) return;

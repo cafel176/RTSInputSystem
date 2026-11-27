@@ -77,6 +77,10 @@ void URTSCommandParamPicker::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 {
+	if (bQueueEnabled && CommandType != EBehaviorState::Move && CommandType != EBehaviorState::MoveAttack && CommandType != EBehaviorState::Idle)
+	{
+		return false;
+	}
 	if (bPicking && CommandType == PickingCommandType)
 	{
 		EndPick(false);
@@ -92,7 +96,6 @@ bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 	}
 
 	bPicking = true;
-	PickingCommandType = CommandType;
 
 	// 有专属拾取流程的指令初始化各自的状态。
 	switch (CommandType)
@@ -114,12 +117,24 @@ bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 		ChasePick.Reset();
 		break;
 	case EBehaviorState::Reinforce:
+		break;
 	case EBehaviorState::Move:
 	case EBehaviorState::MoveAttack:
+		// 队列模式使用另一套多次拾取 + 双击下发的逻辑。
+		if (bQueueEnabled)
+		{
+			if (CommandType != EBehaviorState::Move && CommandType != EBehaviorState::MoveAttack)
+			{
+				MoveQueuePick.Reset();		//队列模式允许在移动和移动攻击之间切换
+			}
+			SampleMoveQueueAirAltitude();
+		}
+
 		break;
 	default:
 		break;
 	}
+	PickingCommandType = CommandType;
 
 	OnPickingStateChanged.Broadcast(PickingCommandType);
 
@@ -148,6 +163,7 @@ void URTSCommandParamPicker::EndPick(bool bCompleted)
 	PatrolPick.Reset();
 	ScatterPick.Reset();
 	ChasePick.Reset();
+	MoveQueuePick.Reset();
 
 	OnPickingStateChanged.Broadcast(PickingCommandType);
 }
@@ -160,6 +176,43 @@ bool URTSCommandParamPicker::StopPicking()
 	}
 	EndPick(false);
 	return true;
+}
+
+//——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
+// 队列 / 循环开关
+//——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
+
+bool URTSCommandParamPicker::SetQueueEnabled(bool bEnabled)
+{
+	bQueueEnabled = bEnabled;
+
+	if (bQueueEnabled && bPicking && PickingCommandType != EBehaviorState::Move && PickingCommandType != EBehaviorState::MoveAttack)
+	{
+		EndPick(false);
+	}
+	else
+	{
+		SampleMoveQueueAirAltitude();
+	}
+	
+	// 循环依赖队列：队列关掉时循环没有承载对象，连带清掉，两个开关保持一致的下限。
+	if (!bQueueEnabled)
+	{
+		bLoopEnabled = false;
+	}
+	return bQueueEnabled;
+}
+
+bool URTSCommandParamPicker::SetLoopEnabled(bool bEnabled)
+{
+	// 队列未开启时循环不可用：拒绝写入而不是静默改成 false——调用方（面板）在
+	// 队列未开启时本来就该禁用这个开关，真传进来属于异常路径，返回 false 暴露它。
+	if (!bQueueEnabled)
+	{
+		return false;
+	}
+	bLoopEnabled = bEnabled;
+	return bLoopEnabled;
 }
 
 bool URTSCommandParamPicker::StartPickingPatrol()   { return BeginPick(EBehaviorState::Patrol); }
@@ -260,7 +313,25 @@ void URTSCommandParamPicker::HandlePointerMoved()
 		break;
 	case EBehaviorState::Move:
 	case EBehaviorState::MoveAttack:
-		HandleMovePointerMoved();
+		// 队列模式走多次拾取 + 双击下发的另一套输入逻辑。
+		if (bQueueEnabled)
+		{
+			if (MoveQueuePick.AltitudeAdjustingIndex >= 0)
+			{
+				// 高度调整模式：光标移动只改被调整球的高度。
+				HandleMoveQueueAltitudeAdjusting();
+			}
+			else
+			{
+				// 常规拾取：先做空中球悬停命中（驱动高亮），再刷新预览。
+				UpdateMoveQueueAirHover();
+				HandleMoveQueuePointerMoved();
+			}
+		}
+		else
+		{
+			HandleMovePointerMoved();
+		}
 		break;
 	default:
 		break;
@@ -289,7 +360,33 @@ void URTSCommandParamPicker::HandleLeftPressed()
 		break;
 	case EBehaviorState::Move:
 	case EBehaviorState::MoveAttack:
-		HandleMoveLeftPressed();
+		// 队列模式走多次拾取 + 双击下发的另一套输入逻辑。
+		if (bQueueEnabled)
+		{
+			// 高度调整模式中：左键按下不产生新点 / 不触发双击，直接消费。
+			if (MoveQueuePick.AltitudeAdjustingIndex >= 0)
+			{
+				break;
+			}
+			// 先刷新悬停命中（PointerMoved 可能晚于本次按下位置），点到空中球则
+			// 拦截本次左键，进入该球的高度调整模式。
+			UpdateMoveQueueAirHover();
+			if (MoveQueuePick.HoveredAirPointIndex >= 0)
+			{
+				MoveQueuePick.AltitudeAdjustingIndex = MoveQueuePick.HoveredAirPointIndex;
+				FVector2D CursorScreen = FVector2D::ZeroVector;
+				QueryCursorScreenPosition(CursorScreen);
+				MoveQueuePick.AltitudeAdjustStartCursorY = CursorScreen.Y;
+				MoveQueuePick.AltitudeAdjustStartAltitude =
+					MoveQueuePick.TargetPoints[MoveQueuePick.AltitudeAdjustingIndex].AirAltitude;
+				break;
+			}
+			HandleMoveQueueLeftPressed();
+		}
+		else
+		{
+			HandleMoveLeftPressed();
+		}
 		break;
 	default:
 		break;
@@ -325,6 +422,15 @@ void URTSCommandParamPicker::HandleLeftReleased()
 
 	switch (PickingCommandType)
 	{
+	case EBehaviorState::Move:
+	case EBehaviorState::MoveAttack:
+		// 队列模式：高度调整中左键抬起 = 定稿新高度并退出调整模式。
+		if (bQueueEnabled && MoveQueuePick.AltitudeAdjustingIndex >= 0)
+		{
+			HandleMoveQueueAltitudeAdjustEnd();
+			break;
+		}
+		break;
 	case EBehaviorState::Patrol:
 		HandlePatrolLeftReleased();
 		break;
@@ -482,6 +588,12 @@ int32 URTSCommandParamPicker::IssuePatrolToSelection(const FVector& Center, floa
 			Patrol->OriginMode = EPatrolOriginMode::Custom;
 			Patrol->Origin = Center;
 			Patrol->PatrolRange = PatrolRange;
+		}
+		if (FBehavior* behavior = Mass->GetFragmentPtr<FBehavior>(Agent))
+		{
+			behavior->OnPatrolRoundEnd = EBehaviorChoice::Patrol;
+			behavior->OnLostTarget = EBehaviorChoice::Patrol;
+			behavior->OnReturnFinish = EBehaviorChoice::Patrol;
 		}
 		// 先写配置再切行为：SwitchAgentBehavior 只负责激活 Patrol 态，
 		// 行为处理器随后按 Custom 圆心与范围选点。
@@ -945,6 +1057,305 @@ int32 URTSCommandParamPicker::IssueMoveToSelection(const FVector& Target)
 }
 
 //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
+// 机动队列拾取状态机（bQueueEnabled == true 时的另一套逻辑）
+//——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
+
+namespace
+{
+	/** 双击判定：两次左键按下间隔小于该秒数且屏幕位置接近即视为双击。 */
+	constexpr double MoveQueueDoubleClickSeconds = 0.35;
+	/** 双击判定的屏幕位置容差（像素）。 */
+	constexpr float MoveQueueDoubleClickScreenPixels = 24.0f;
+}
+
+void URTSCommandParamPicker::HandleMoveQueuePointerMoved()
+{
+	// 与单点模式一致：光标每动一次重建预览，连线终点跟光标走。
+	RebuildPreview();
+}
+
+void URTSCommandParamPicker::HandleMoveQueueLeftPressed()
+{
+	// 点不到地面（天空等）时本次输入忽略，继续等待。
+	FVector Target;
+	if (!QueryCursorWorldLocation(Target))
+	{
+		return;
+	}
+
+	const double Now = FPlatformTime::Seconds();
+	FVector2D CursorScreen = FVector2D::ZeroVector;
+	QueryCursorScreenPosition(CursorScreen);
+
+	const bool bNearLastClick =
+		FVector2D::Distance(CursorScreen, MoveQueuePick.LastClickScreenPosition) <= MoveQueueDoubleClickScreenPixels;
+	const bool bDoubleClick =
+		MoveQueuePick.LastClickTime > 0.0
+		&& (Now - MoveQueuePick.LastClickTime) <= MoveQueueDoubleClickSeconds
+		&& bNearLastClick;
+
+	MoveQueuePick.LastClickTime = Now;
+	MoveQueuePick.LastClickScreenPosition = CursorScreen;
+
+	if (bDoubleClick)
+	{
+		if (MoveQueuePick.TargetPoints.Num() > 1)
+		{
+			MoveQueuePick.TargetPoints.Pop();		//移除最后一个元素，即排除双击的点位
+			// 双击下发：只把双击之前已拾取的点位依次下发，双击点位本身不入队。
+			IssueMoveQueueToSelection(MoveQueuePick.TargetPoints);
+		}
+		EndPick(true);
+		return;
+	}
+	FMoveQueueTargetPoint targetPoint;
+	targetPoint.Point = Target;
+	targetPoint.Behaviors = PickingCommandType;
+	targetPoint.AirAltitude = MoveQueuePick.MeanAltitude;
+	// 非双击：录入一个新点位并刷新预览。
+	MoveQueuePick.TargetPoints.Add(targetPoint);
+	RebuildPreview();
+}
+
+/**
+ * 每次录入点位时采样一次空中高度：统计选中实体中的飞行单位（FMove::bCanFly），
+ * 取它们当前离地高度（FLocating::Location.Z - FMoving::CachedGroundZ）的平均值。
+ * 没有飞行单位时清除空中层标记。飞行单位在空中持续移动，所以每次点击都重新采样，
+ * 空中预览层始终反映最近一次采样时的空中高度。
+ */
+void URTSCommandParamPicker::SampleMoveQueueAirAltitude()
+{
+	MoveQueuePick.bHasAirLayer = false;
+	MoveQueuePick.MeanAltitude = 0.0f;
+
+	UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(GetWorld());
+	if (!Mass)
+	{
+		return;
+	}
+
+	float AltitudeSum = 0.0f;
+	int32 FlyingCount = 0;
+	for (const FEntityHandle& Agent : GetSelectedEntities())
+	{
+		const FMove* Move = Mass->GetFragmentPtr<FMove>(Agent);
+		if (!Move || !Move->Z.bCanFly)
+		{
+			continue;
+		}
+		const FLocating* Locating = Mass->GetFragmentPtr<FLocating>(Agent);
+		const FMoving* Moving = Mass->GetFragmentPtr<FMoving>(Agent);
+		if (!Locating || !Moving)
+		{
+			continue;
+		}
+		AltitudeSum += FMath::Max(0.0f, Locating->Location.Z - Moving->CachedGroundZ);
+		++FlyingCount;
+	}
+
+	if (FlyingCount > 0)
+	{
+		MoveQueuePick.bHasAirLayer = true;
+		MoveQueuePick.MeanAltitude = AltitudeSum / static_cast<float>(FlyingCount);
+	}
+}
+
+void URTSCommandParamPicker::UpdateMoveQueueAirHover()
+{
+	MoveQueuePick.HoveredAirPointIndex = -1;
+
+	if (!MoveQueuePick.bHasAirLayer || MoveQueuePick.TargetPoints.IsEmpty())
+	{
+		return;
+	}
+
+	const APlayerController* PC = Cast<APlayerController>(GetOwner());
+	if (!PC || !PC->PlayerCameraManager)
+	{
+		return;
+	}
+
+	FVector2D CursorScreen = FVector2D::ZeroVector;
+	if (!PC->GetMousePosition(CursorScreen.X, CursorScreen.Y))
+	{
+		return;
+	}
+
+	// 空中球世界半径 40，与预览渲染的球体半径一致；按相机距离投影成屏幕像素容差。
+	const float AirSphereRadius = 40.0f;
+	const FVector CameraLocation = PC->PlayerCameraManager->GetCameraLocation();
+	float BestPixelDist = TNumericLimits<float>::Max();
+	int32 BestIndex = -1;
+
+	for (int32 Index = 0; Index < MoveQueuePick.TargetPoints.Num(); ++Index)
+	{
+		const FMoveQueueTargetPoint& Point = MoveQueuePick.TargetPoints[Index];
+		const FVector AirCenter(
+			Point.Point.X, Point.Point.Y, Point.Point.Z + Point.AirAltitude);
+
+		FVector2D Projected;
+		//FVector CameraDir;
+		if (!PC->ProjectWorldLocationToScreen(AirCenter, Projected))
+		{
+			continue;
+		}
+
+		const float PixelDist = static_cast<float>(FVector2D::Distance(CursorScreen, Projected));
+		// 球在屏幕上的半径：按其到相机的距离把世界半径换算为像素（近似，用垂直视场）。
+		const float DistToCamera = FVector::Dist(CameraLocation, AirCenter);
+		if (DistToCamera < 1.0f)
+		{
+			continue;
+		}
+		const float ScreenRadius = AirSphereRadius / DistToCamera
+			/ FMath::Tan(FMath::DegreesToRadians(PC->PlayerCameraManager->GetFOVAngle()) * 0.5f);
+		int32 ViewportX = 0;
+		int32 ViewportY = 0;
+		PC->GetViewportSize(ViewportX, ViewportY);
+		// 投影像素 = tan(half-fov) 归一化坐标 ×（视口高一半），与 ProjectWorldLocationToScreen 同尺度。
+		const float ScreenRadiusPixels = ScreenRadius * FMath::Max(ViewportY, 1) * 0.5f;
+		// 命中容差放宽一点（球的屏幕半径 × 1.5，且最小 12 像素），便于点中细小的球。
+		const float HitRadius = FMath::Max(12.0f, ScreenRadiusPixels * 1.5f);
+
+		if (PixelDist <= HitRadius && PixelDist < BestPixelDist)
+		{
+			BestPixelDist = PixelDist;
+			BestIndex = Index;
+		}
+	}
+
+	MoveQueuePick.HoveredAirPointIndex = BestIndex;
+}
+
+void URTSCommandParamPicker::HandleMoveQueueAltitudeAdjusting()
+{
+	const int32 Index = MoveQueuePick.AltitudeAdjustingIndex;
+	if (!MoveQueuePick.TargetPoints.IsValidIndex(Index))
+	{
+		MoveQueuePick.AltitudeAdjustingIndex = -1;
+		return;
+	}
+
+	FVector2D CursorScreen = FVector2D::ZeroVector;
+	if (!QueryCursorScreenPosition(CursorScreen))
+	{
+		return;
+	}
+
+	// 光标每移动 1 像素对应 10 世界单位高度，上抬（Y 减小）加高，下压减高。
+	constexpr float AltitudePerPixel = 10.0f;
+	const float DeltaPixels = MoveQueuePick.AltitudeAdjustStartCursorY - CursorScreen.Y;
+	FMoveQueueTargetPoint& Point = MoveQueuePick.TargetPoints[Index];
+	Point.AirAltitude = FMath::Max(0.0f, MoveQueuePick.AltitudeAdjustStartAltitude + DeltaPixels * AltitudePerPixel);
+
+	RebuildPreview();
+}
+
+void URTSCommandParamPicker::HandleMoveQueueAltitudeAdjustEnd()
+{
+	// 新高度已实时写入 TargetPoints[Index].AirAltitude，抬起只需退出调整模式。
+	MoveQueuePick.AltitudeAdjustingIndex = -1;
+	RebuildPreview();
+}
+
+int32 URTSCommandParamPicker::IssueMoveQueueToSelection(const TArray<FMoveQueueTargetPoint>& Points)
+{
+	if (Points.IsEmpty())
+	{
+		UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Move queue issued with no picked points; nothing to do."));
+		return 0;
+	}
+
+	const TArray<FEntityHandle> Agents = GetSelectedEntities();
+	if (Agents.IsEmpty())
+	{
+		UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Move queue issued with empty selection; nothing to do."));
+		return 0;
+	}
+	URTSCommandSubsystem::ClearQueuedLocationCommands_S(this,Agents);
+
+	const APlayerController* PC = Cast<APlayerController>(GetOwner());
+	const ULocalPlayer* LocalPlayer = PC ? PC->GetLocalPlayer() : nullptr;
+	URTSSelectionSubsystem* Selection = LocalPlayer
+		? LocalPlayer->GetSubsystem<URTSSelectionSubsystem>()
+		: nullptr;
+	if (!Selection)
+	{
+		return 0;
+	}
+
+	FGameplayTag CommandTag;
+	const bool bOffsetTargets = Agents.Num() > 1;
+	// 偏移量按实体类型缩放：与右键编队路径（IssueMoveTo 的 BuildFormationLocations）同源，
+	// 用每个实体自身碰撞体半径（ComputeAgentFormationRadius，FromCollider）决定散布圈大小——
+	// 人（半径小）偏移小，坦克（半径大）偏移大。散布半径取编队槽距 2×半径×槽距系数，
+	// 保证任意两个单位不会落在同一个点附近，与右键编队的间距一致。
+	UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(GetWorld());
+	const URTSInputPanelSettings* FormationSettings = RTSUnitTypeProtocol::GetSettings();
+	const float PitchScale = FormationSettings
+		? FMath::Max(FormationSettings->MoveFormationSlotPitchScale, 1.f)
+		: 1.5f;
+	// 队列语义：点位按拾取顺序入队，队列参数固定为 true；不按实体随机偏移目标点。
+	int32 IssuedCount = 0;
+	int32 index = 0;
+	for (const FEntityHandle& Agent : Agents)
+	{
+		for (const FMoveQueueTargetPoint& Point : Points)
+		{
+			CommandTag = FGameplayTag::RequestGameplayTag(
+				Point.Behaviors == EBehaviorState::MoveAttack
+				? FName(TEXT("RTS.Command.Attack"))
+				: FName(TEXT("RTS.Command.Move")),
+				/*ErrorIfNotFound=*/false);
+			index++;
+			if (!CommandTag.IsValid())
+			{
+				return 0;
+			}
+			FVector AgentTarget = Point.Point;
+			const FMove* Move = Mass->GetFragmentPtr<FMove>(Agent);
+			// 飞行单位的高度偏移叠加在目标 Z 上，且走绝对 Z 语义。
+			const bool bAbsolutePos = Move && Move->Z.bCanFly;
+			if (bAbsolutePos)
+			{
+				AgentTarget.Z += Point.AirAltitude;
+			}
+
+			if (bOffsetTargets)
+			{
+				float AgentRadius = 0.0f;
+				if (Mass)
+				{
+					AgentRadius = UMassBattleFormationAlgorithms::ComputeAgentFormationRadius(
+						Mass, Agent, EAgentBoundMode::FromCollider, 1.f);
+				}
+				// 半径取不到（句柄失效等）时退回编队路径的默认身位 34。
+				const float ScatterRadius = 2.0f * FMath::Max(AgentRadius, 34.0f) * PitchScale;
+				const FVector2D Offset = FMath::RandPointInCircle(ScatterRadius);
+				AgentTarget += FVector(Offset.X, Offset.Y, 0.0f);
+			}
+
+			if (URTSCommandSubsystem::IssueCommandForEntities(
+				this,
+				CommandTag,
+				{Agent},
+				&AgentTarget,
+				FEntityHandle(),
+				/*bQueue=*/true,
+				ERTSMoveNavigationScale::Auto,{}, false, 0.0f, nullptr,
+				bAbsolutePos, bLoopEnabled))
+			{
+				++IssuedCount;
+			}
+		}
+	}
+
+	UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Move queue issued to %d units (%d points, command %d)."),
+		Agents.Num(), Points.Num(), static_cast<int32>(PickingCommandType));
+	return IssuedCount;
+}
+
+//——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
 // 预览绘制
 //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
 
@@ -1050,10 +1461,17 @@ void URTSCommandParamPicker::RebuildPreview()
 		return;
 	}
 
-	// 机动/机动攻击：所有选中实体到光标的绿色连线 + 光标处线框球。
+	// 机动/机动攻击：队列模式用「拾取点连线」预览；单点模式用旧预览。
 	if (PickingCommandType == EBehaviorState::Move || PickingCommandType == EBehaviorState::MoveAttack)
 	{
-		RebuildMovePreview();
+		if (bQueueEnabled)
+		{
+			RebuildMoveQueuePreview();
+		}
+		else
+		{
+			RebuildMovePreview();
+		}
 		return;
 	}
 
@@ -1098,6 +1516,99 @@ void URTSCommandParamPicker::RebuildPreview()
 		if (FVector CursorWorld; QueryCursorWorldLocation(CursorWorld))
 		{
 			Lines.Emplace(CircleCenter, CursorWorld, FLinearColor(1.0f, 1.0f, 0.3f, 0.8f), -1.0f, 0.0f, 1, BatchId);
+		}
+	}
+
+	if (!Lines.IsEmpty())
+	{
+		LineBatcher->DrawLines(Lines);
+	}
+}
+
+/**
+ * 机动队列预览（bQueueEnabled == true）：把已拾取的点位依次连线，
+ * 最后一点到光标补一条虚色参考线；每个点位画一个小线框球作标记。
+ */
+void URTSCommandParamPicker::RebuildMoveQueuePreview()
+{
+	UWorld* World = GetWorld();
+	ULineBatchComponent* LineBatcher = World
+		? World->GetLineBatcher(UWorld::ELineBatcherType::WorldPersistent)
+		: nullptr;
+	if (!LineBatcher)
+	{
+		return;
+	}
+
+	const uint32 BatchId = GetPreviewBatchId();
+	LineBatcher->ClearBatch(BatchId);
+
+	// 颜色区分指令类型：Move 为绿色，MoveAttack（移动攻击）为蓝色。
+	FLinearColor PreviewColor;
+
+	TArray<FBatchedLine> Lines;
+
+	// 已拾取点位：小线框球标记 + 依次连线。
+	const TArray<FMoveQueueTargetPoint>& Points = MoveQueuePick.TargetPoints;
+	for (int32 Index = 0; Index < Points.Num(); ++Index)
+	{
+		PreviewColor = Points[Index].Behaviors == EBehaviorState::MoveAttack ? FLinearColor(0.0f, 0.0f, 1.0f, 1.0f) : FLinearColor(0.0f, 1.0f, 0.0f, 1.0f);
+
+		AppendWireframeSphere(Lines, Points[Index].Point, 40.0f, PreviewColor, 0.0f, BatchId, 16);
+		if (Index > 0)
+		{
+			Lines.Emplace(Points[Index - 1].Point, Points[Index].Point, PreviewColor, -1.0f, 0.0f, 1, BatchId);
+		}
+	}
+
+	// 最后一点到光标的参考线（还未落点的那段）。
+	if (!Points.IsEmpty())
+	{
+		PreviewColor = PickingCommandType == EBehaviorState::MoveAttack ? FLinearColor(0.0f, 0.0f, 1.0f, 1.0f) : FLinearColor(0.0f, 1.0f, 0.0f, 1.0f);
+		if (FVector CursorWorld; QueryCursorWorldLocation(CursorWorld))
+		{
+			Lines.Emplace(Points.Last().Point, CursorWorld,
+				FLinearColor(PreviewColor.R, PreviewColor.G, PreviewColor.B, 0.5f),
+				-1.0f, 0.0f, 1, BatchId);
+		}
+	}
+
+	// 空中预览层：选中实体里有飞行单位时，把每个拾取点抬升到记录的空中平均离地高度，
+	// 在空中再画一条同样的「点标记 + 依次连线 + 末点到光标」的预览，颜色用青色区分地面层。
+	if (MoveQueuePick.bHasAirLayer)
+	{
+		const FLinearColor AirColor(0.3f, 0.9f, 1.0f, 1.0f);
+		const FLinearColor AirCursorColor(0.3f, 0.9f, 1.0f, 0.5f);
+		auto AirPoint = [](const FVector& P,const float& alt)
+		{
+			return FVector(P.X, P.Y, P.Z + alt);
+		};
+
+		for (int32 Index = 0; Index < Points.Num(); ++Index)
+		{
+			// 悬停 / 高度调整中的空中球高亮为黄色，其余保持青色。
+			const bool bHighlighted =
+				Index == MoveQueuePick.HoveredAirPointIndex
+				|| Index == MoveQueuePick.AltitudeAdjustingIndex;
+			const FLinearColor BallColor = bHighlighted
+				? FLinearColor(1.0f, 1.0f, 0.0f, 1.0f)
+				: AirColor;
+			const FVector AirCurrent = AirPoint(Points[Index].Point,Points[Index].AirAltitude);
+			AppendWireframeSphere(Lines, AirCurrent, 40.0f, BallColor, 0.0f, BatchId, 16);
+			if (Index > 0)
+			{
+				Lines.Emplace(AirPoint(Points[Index - 1].Point, Points[Index - 1].AirAltitude), AirCurrent, AirColor, -1.0f, 0.0f, 1, BatchId);
+			}
+			// 同一拾取点的地面到空中的竖直参考线，标示两层之间的对应关系。
+			Lines.Emplace(Points[Index].Point, AirCurrent, FLinearColor(AirColor.R, AirColor.G, AirColor.B, 0.3f), -1.0f, 0.0f, 1, BatchId);
+		}
+
+		if (!Points.IsEmpty())
+		{
+			if (FVector CursorWorld; QueryCursorWorldLocation(CursorWorld))
+			{
+				Lines.Emplace(AirPoint(Points.Last().Point, Points.Last().AirAltitude), AirPoint(CursorWorld, MoveQueuePick.MeanAltitude), AirCursorColor, -1.0f, 0.0f, 1, BatchId);
+			}
 		}
 	}
 

@@ -71,6 +71,76 @@ struct FChasePickData
 };
 
 
+struct FMoveQueueTargetPoint
+{
+	//选取的点左边
+	FVector Point;
+	//对应的动作
+	EBehaviorState Behaviors;
+	//飞行单位在此点的高度
+	float AirAltitude = 0.0f;
+
+};
+
+/**
+ * 机动/机动攻击在「队列」模式（bQueueEnabled == true）下的拾取状态：
+ * 左键多次点击依次录入多个点位，双击左键把已录入点位按顺序下发（bQueue=true）。
+ * 只在队列模式下的 Move / MoveAttack 拾取期间有意义。
+ */
+struct FMoveQueuePickData
+{
+	/** 已拾取的世界坐标点位和动作类型，以及高度等信息（按点击顺序）。 */
+	TArray<FMoveQueueTargetPoint> TargetPoints;
+
+	/**
+	 * 空中预览层：选中实体中存在飞行单位时生效，值为所有飞行单位当前
+	 * 离地高度（Location.Z - CachedGroundZ）的平均值；无飞行单位时为 false。
+	 */
+	bool bHasAirLayer = false;
+	float MeanAltitude = 0.0f;		//平均高度
+
+	/** 上一次左键按下的时间（秒，FPlatformTime），用于双击判定。 */
+	double LastClickTime = 0.0;
+
+	/** 上一次左键按下的屏幕位置（辅助双击判定）。 */
+	FVector2D LastClickScreenPosition = FVector2D::ZeroVector;
+
+	// ── 空中球高度调整模式 ────────────────────────────────────────────────────────────────
+
+	/**
+	 * 光标悬停的空中球索引（TargetPoints 下标）；-1 表示未悬停。
+	 * 在 HandleMoveQueuePointerMoved 中用屏幕投影判定，驱动高亮渲染。
+	 */
+	int32 HoveredAirPointIndex = -1;
+
+	/**
+	 * 高度调整模式：左键点到空中球后进入。取值 -1 表示不在调整模式；
+	 * 否则为正在调整的 TargetPoints 下标。调整模式下左键移动只改该点 AirAltitude，
+	 * 左键抬起时定稿并退出；期间拦截新点录入 / 双击下发。
+	 */
+	int32 AltitudeAdjustingIndex = -1;
+
+	/** 进入高度调整时光标的屏幕 Y（拖拽只在 Y 方向累计高度变化）。 */
+	float AltitudeAdjustStartCursorY = 0.0f;
+
+	/** 进入高度调整时该点的 AirAltitude（用于按屏幕像素换算高度增量）。 */
+	float AltitudeAdjustStartAltitude = 0.0f;
+
+	void Reset()
+	{
+		TargetPoints.Reset();
+		bHasAirLayer = false;
+		LastClickTime = 0.0;
+		LastClickScreenPosition = FVector2D::ZeroVector;
+		MeanAltitude = 0.0f;
+		HoveredAirPointIndex = -1;
+		AltitudeAdjustingIndex = -1;
+		AltitudeAdjustStartCursorY = 0.0f;
+		AltitudeAdjustStartAltitude = 0.0f;
+	}
+};
+
+
 /**
  * 散开指令的拾取状态：圆心/半径录入进度、拖拽判定与预览所需的数据全部集中在这里。
  * 只在 PickingCommandType == Scatter 期间有意义。录入流程与巡逻完全同构。
@@ -222,6 +292,41 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
 	bool StartPickingStop();
 
+	// ── 队列 / 循环开关（指令面板左下角） ───────────────────────────────────────────────────
+	//
+	// 面板级指令状态，权威在这里（与拾取状态同处一个组件），指令面板只是视图：
+	//   - "队列"未开启："循环"开关被禁用（开关状态强制为 false）；
+	//   - "队列"开启："循环"可用；此时除"机动 / 机动攻击 / 停止"外的指令按钮在面板上禁用
+	//     （面板折算，见 UCommandPanelWidgetVaCuus::PushModel）。
+	// 面板在每次推模型与开关点击时读写这组接口，不持有自己的副本。
+
+	/** "队列"开关当前状态。 */
+	UFUNCTION(BlueprintPure, Category = "RTS Input|Command Picker")
+	bool IsQueueEnabled() const { return bQueueEnabled; }
+
+	/** "循环"开关当前状态（"队列"未开启时恒为 false）。 */
+	UFUNCTION(BlueprintPure, Category = "RTS Input|Command Picker")
+	bool IsLoopEnabled() const { return bLoopEnabled; }
+
+	/**
+	 * 设置"队列"开关。关闭时连带把"循环"也关掉（循环依赖队列，见 bLoopEnabled 注释）。
+	 * 返回设置后的值。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool SetQueueEnabled(bool bEnabled);
+
+	/** 设置"循环"开关。"队列"未开启时调用无效（返回 false，状态不会被改动）。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool SetLoopEnabled(bool bEnabled);
+
+	/** 翻转"队列"开关，返回翻转后的值。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool ToggleQueueEnabled() { return SetQueueEnabled(!bQueueEnabled); }
+
+	/** 翻转"循环"开关，返回翻转后的值；"队列"未开启时无效并返回 false。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
+	bool ToggleLoopEnabled() { return SetLoopEnabled(!bLoopEnabled); }
+
 	/** 停止（取消）拾取。不在拾取时返回 false。 */
 	UFUNCTION(BlueprintCallable, Category = "RTS Input|Command Picker")
 	bool StopPicking();
@@ -316,6 +421,38 @@ private:
 	/** 机动左键：以点击坐标为目标点对全部选中实体下发移动并完成拾取。 */
 	void HandleMoveLeftPressed();
 
+	// ── 机动队列拾取状态机（bQueueEnabled == true 时的另一套逻辑） ────────────────────────
+
+	/** 队列模式光标移动：预览随光标刷新（连线延伸到光标）。 */
+	void HandleMoveQueuePointerMoved();
+	/**
+	 * 队列模式左键：与上次点击间隔小于双击阈值（且屏幕位置相近）视为双击——
+	 * 把已录入点位依次下发（bQueue=true，不含双击点位）并完成拾取；
+	 * 否则录入一个新点位并刷新预览。
+	 */
+	void HandleMoveQueueLeftPressed();
+
+	/** 队列模式下发：把点位按顺序对全部选中实体逐个下发（bQueue=true）。 */
+	int32 IssueMoveQueueToSelection(const TArray<FMoveQueueTargetPoint>& Points);
+
+	/**
+	 * 采样空中预览层高度：统计选中实体中的飞行单位（FMove::bCanFly），
+	 * 取它们当前离地高度（FLocating::Location.Z - FMoving::CachedGroundZ）的平均值，
+	 * 写入 MoveQueuePick.bHasAirLayer / AirAltitude；无飞行单位时标记为 false。
+	 */
+	void SampleMoveQueueAirAltitude();
+
+	/**
+	 * 光标屏幕位置与各空中球的屏幕投影做命中判定，结果写入 MoveQueuePick.HoveredAirPointIndex
+	 * （-1 表示未命中）。球半径 40 世界单位，按相机距离换算成屏幕像素后判定。
+	 */
+	void UpdateMoveQueueAirHover();
+
+	/** 高度调整中：按光标 Y 相对按下点的像素差换算成高度增量，只改该点的 AirAltitude。 */
+	void HandleMoveQueueAltitudeAdjusting();
+	/** 高度调整结束（左键抬起）：定稿新高度并退出调整模式。 */
+	void HandleMoveQueueAltitudeAdjustEnd();
+
 	/**
 	 * 机动下发：以 Target 为目标点对全部选中实体下发移动（Move 或 MoveAttack，
 	 * 按 PickingCommandType 决定）。选中多个实体时每个实体的目标点做随机偏移，防止挤在一起。
@@ -328,6 +465,8 @@ private:
 	void RebuildPreview();
 	/** 机动预览：所有选中实体到光标的绿色连线 + 光标处线框球。 */
 	void RebuildMovePreview();
+	/** 机动队列预览（bQueueEnabled == true）：拾取点依次连线 + 点位标记 + 末点到光标参考线。 */
+	void RebuildMoveQueuePreview();
 	/** 追击预览：所有选中实体到光标的连线。 */
 	void RebuildChasePreview();
 	/** 清掉预览批。 */
@@ -352,6 +491,15 @@ private:
 	/** 是否处于拾取状态。 */
 	bool bPicking = false;
 
+	/** "队列"开关（指令面板左下角）。关闭时"循环"被强制关闭。 */
+	bool bQueueEnabled = false;
+
+	/**
+	 * "循环"开关。依赖"队列"：语义是"队列里的指令循环执行"，队列没开时循环无意义，
+	 * 所以 SetQueueEnabled(false) 会连带把它清掉，SetLoopEnabled 在队列未开启时拒绝写入。
+	 */
+	bool bLoopEnabled = false;
+
 	/** 当前正在拾取的指令类型（复用 MassBattle 的 EBehaviorState，不新造枚举）。 */
 	EBehaviorState PickingCommandType = EBehaviorState::Idle;
 
@@ -363,6 +511,9 @@ private:
 
 	/** 追击拾取的当前状态。 */
 	FChasePickData ChasePick;
+
+	/** 机动队列拾取的当前状态（bQueueEnabled == true 时使用）。 */
+	FMoveQueuePickData MoveQueuePick;
 
 	/** 预览线批 id（导出为静态函数避免依赖实例地址，参照导航测试的做法）。 */
 	static uint32 PreviewBatchIdCounter;

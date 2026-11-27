@@ -68,6 +68,9 @@ public:
 	 */
 	void HandlePointerMoved();
 
+	void HandleMouseRightPressed();
+	void HandleMouseRightReleased();
+
 	/** 处理一次控制组热键（0-9，由 URTSInputRouter 的输入绑定转发）。 */
 	void HandleControlGroupHotkey(int32 GroupIndex);
 
@@ -107,7 +110,7 @@ public:
 
 	// Input Action handler for Right Click
 	UFUNCTION(BlueprintCallable, Category = "RTSCamera - Selection")
-	void OnIssueCommand(const FInputActionValue& Value);
+	void OnIssueCommand();
 
 	// Function to clear selected actors, can be overridden in Blueprints
 	UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "RTSCamera - Selection")
@@ -189,6 +192,7 @@ private:
 
 	FVector2D SelectionStart;
 	FVector2D SelectionEnd;
+	FVector2D RightPressPos;
 
 	bool bIsSelecting;
 	bool bSkipCurrentSelectionClick = false;

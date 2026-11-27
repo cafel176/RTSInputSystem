@@ -2,6 +2,9 @@
 
 #include "RTSInputSystem.h"
 #include "RTSInputPanelSettings.h"
+#include "RTSRlCommandHandler.h"
+#include "MassBattleSystemSubsystem.h"
+#include "Engine/World.h" // FWorldDelegates：子系统未就绪时兜底注入处理器
 #include "GameplayTagsManager.h"
 
 #define LOCTEXT_NAMESPACE "FRTSInputSystemModule"
@@ -10,6 +13,15 @@ DEFINE_LOG_CATEGORY(LogRTSInputSystem);
 
 void FRTSInputSystemModule::StartupModule()
 {
+	// 创建 RL 命令处理器并注入 MassBattleSystem 子系统：OnRlFastAdvance 下发的
+	// Move / AttackMove 命令由此改走 RTS 输入侧的命令链路（IssueCommandForEntities）。
+	// 子系统实例此时可能尚未创建（GameInstance 子系统随世界启动），
+	// 因此这里用实例指针记录，在子系统 Initialize 后的首次可用时机设置。
+	// 做法：直接在 UMassBattleSystemSubsystem::Initialize 完成后由世界初始化回调补设 ——
+	// 简化为：在子系统存在时立即设置，否则挂 OnPostWorldInitialization 补设。
+	// 见文件底部的 HandleRlCommandHandlerInjection()。
+	HandleRlCommandHandlerInjection();
+
 	UGameplayTagsManager& TagsManager = UGameplayTagsManager::Get();
 	TagsManager.AddNativeGameplayTag(FName(TEXT("RTS.Command.Move")), TEXT("Default RTS unit move command"));
 	TagsManager.AddNativeGameplayTag(FName(TEXT("RTS.Command.Attack")), TEXT("Default RTS unit attack command"));
@@ -86,6 +98,28 @@ void FRTSInputSystemModule::StartupModule()
 	TagsManager.AddNativeGameplayTag(FName(TEXT("RTS.Selection.Structure.MilitaryCamp")), TEXT("Military camps and bases."));
 
 	RTSUnitTypeProtocol::GetSettings();
+}
+
+void FRTSInputSystemModule::HandleRlCommandHandlerInjection()
+{
+	// UMassBattleSystemSubsystem 是 GameInstance 子系统，随游戏实例创建；
+	// 模块启动（StartupModule）时它通常已存在（编辑器/单地图启动流程中 GameInstance 早于模块可见）。
+	// 若尚未创建，挂一次 OnPostWorldInitialization 兜底：首个世界初始化时子系统一定可用。
+	if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+	{
+		Subsystem->SetRlCommandHandler(TUniquePtr<FRlCommandHandler>(new FRTSRlCommandHandler()));
+		return;
+	}
+
+	FWorldDelegates::OnPostWorldInitialization.AddLambda(
+		[](UWorld* World, const FWorldInitializationValues)
+		{
+			if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+			{
+				// SetRlCommandHandler 内部覆盖式赋值，重复触发无副作用。
+				Subsystem->SetRlCommandHandler(TUniquePtr<FRlCommandHandler>(new FRTSRlCommandHandler()));
+			}
+		});
 }
 
 void FRTSInputSystemModule::ShutdownModule()

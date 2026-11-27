@@ -663,7 +663,7 @@ void URTSInputRouter::HandleMouseRightPressed(const FInputActionValue& Value)
 	case ERTSInputMode::Normal:
 		if (Selector)
 		{
-			Selector->OnIssueCommand(Value);
+			Selector->HandleMouseRightPressed();
 		}
 		break;
 	case ERTSInputMode::NavigationTest:
@@ -699,6 +699,10 @@ void URTSInputRouter::HandleMouseRightReleased(const FInputActionValue& Value)
 	case ERTSInputMode::CommandParamPick:
 		break;
 	case ERTSInputMode::Normal:
+		if (Selector)
+		{
+			Selector->HandleMouseRightReleased();
+		}
 		break;
 	case ERTSInputMode::NavigationTest:
 		break;

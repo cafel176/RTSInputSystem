@@ -481,7 +481,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	const TArray<FEntityHandle>& Entities, const FVector* Location, FEntityHandle Target,
 	bool bQueue, ERTSMoveNavigationScale NavigationScale,
 	const FRTSCommandTasksPrepared& TasksPrepared, bool bTargetBehaviorsCanInterrupt,
-	float AcceptanceRadiusOverride, bool* bNavigationRejected)
+	float AcceptanceRadiusOverride, bool* bNavigationRejected, bool bAbsolutePos, bool bLoop)
 {
 	if (bNavigationRejected) *bNavigationRejected = false;
 	if (!WorldContext || !WorldContext->GetWorld() || !Tag.IsValid() || Entities.IsEmpty()
@@ -519,7 +519,8 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	const bool bHasTarget = UMassAPIFuncLib::IsValid(WorldContext, Target);
 	const TArray<FEntityHandle> CompatibleEntities =
 		FilterEntitiesForCommand(WorldContext, Entities, Tag, Location != nullptr, bHasTarget);
-	if (CompatibleEntities.IsEmpty()) return false;
+	if (CompatibleEntities.IsEmpty())
+		return false;
 
 	const auto ClearReplacedOrders = [&Owners, &CompatibleEntities, bQueue]()
 	{
@@ -562,15 +563,17 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		return RecordAccepted(IssueAttackTarget(WorldContext, CompatibleEntities, Target,
 			PrepareAcceptedTasks, bTargetBehaviorsCanInterrupt));
 	}
-	if (!Location) return false;
+	if (!Location) 
+		return false;
 	if (bQueue)
 	{
-		if (!InputOwner || TasksPrepared) return false;
-		InputOwner->QueueLocationCommand(Tag, CompatibleEntities, *Location, Tag == AttackTag, NavigationScale);
+		if (!InputOwner || TasksPrepared) 
+			return false;
+		InputOwner->QueueLocationCommand(Tag, CompatibleEntities, *Location, Tag == AttackTag, NavigationScale, bAbsolutePos, bLoop);
 		return true;
 	}
 	return RecordAccepted(IssueMoveTo(WorldContext, CompatibleEntities, *Location,
-		Tag == AttackTag, NavigationScale, PrepareAcceptedTasks, AcceptanceRadiusOverride, bNavigationRejected));
+		Tag == AttackTag, NavigationScale, PrepareAcceptedTasks, AcceptanceRadiusOverride, bNavigationRejected, bAbsolutePos));
 }
 
 bool URTSCommandSubsystem::IsEntityMoving(const FEntityHandle& Entity) const
@@ -598,7 +601,8 @@ void URTSCommandSubsystem::QueueLocationCommand(
 	const TArray<FEntityHandle>& SelectedEntities,
 	const FVector& Location,
 	bool bCanInterrupt,
-	ERTSMoveNavigationScale NavigationScale)
+	ERTSMoveNavigationScale NavigationScale,
+	bool bAbsolutePos, bool bLoop)
 {
 	constexpr int32 MaxQueuedCommandsPerEntity = 64;
 	for (const FEntityHandle& Entity : SelectedEntities)
@@ -612,7 +616,9 @@ void URTSCommandSubsystem::QueueLocationCommand(
 		Order.Tag = Tag;
 		Order.Location = Location;
 		Order.bCanInterrupt = bCanInterrupt;
+		Order.bAbsolutePos = bAbsolutePos;
 		Order.NavigationScale = NavigationScale;
+		Order.bLoop = bLoop;
 
 		if (ActiveQueuedLocationEntities.Contains(Entity) || IsEntityMoving(Entity))
 		{
@@ -624,6 +630,15 @@ void URTSCommandSubsystem::QueueLocationCommand(
 			ActiveQueuedLocationEntities.Add(Entity);
 			continue;
 		}
+		if (bLoop)
+		{
+			TArray<FQueuedLocationCommand>& Queue = QueuedLocationCommands.FindOrAdd(Entity);
+			if (Queue.Num() < MaxQueuedCommandsPerEntity)
+			{
+				Queue.Add(MoveTemp(Order));
+			}
+			ActiveQueuedLocationEntities.Add(Entity);
+		}
 
 		const TArray<FEntityHandle> SingleEntity{Entity};
 		if (IssueMoveTo(
@@ -631,7 +646,8 @@ void URTSCommandSubsystem::QueueLocationCommand(
 			SingleEntity,
 			Location,
 			bCanInterrupt,
-			NavigationScale))
+			NavigationScale,{}, 0.0, nullptr,
+			bAbsolutePos))
 		{
 			ActiveQueuedLocationEntities.Add(Entity);
 			for (URTSCommandSubsystem* Owner : GetWorldCommandOwners(this))
@@ -655,6 +671,15 @@ void URTSCommandSubsystem::ClearQueuedLocationCommands(const TArray<FEntityHandl
 
 }
 
+void URTSCommandSubsystem::ClearQueuedLocationCommands_S(UObject* WorldContext, const TArray<FEntityHandle>& Entities)
+{
+	const TArray<URTSCommandSubsystem*> Owners = GetWorldCommandOwners(WorldContext);
+	for (URTSCommandSubsystem* Owner : Owners)
+	{
+		Owner->ClearQueuedLocationCommands(Entities);
+	}
+}
+
 void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
 	const TArray<FEntityHandle>& Entities)
 {
@@ -676,6 +701,10 @@ void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
 		}
 
 		const FQueuedLocationCommand NextOrder = (*Queue)[0];
+		if (NextOrder.bLoop)
+		{
+			Queue->Add(NextOrder);
+		}
 		Queue->RemoveAt(0);
 		if (Queue->IsEmpty())
 		{
@@ -688,7 +717,8 @@ void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
 			SingleEntity,
 			NextOrder.Location,
 			NextOrder.bCanInterrupt,
-			NextOrder.NavigationScale))
+			NextOrder.NavigationScale, {},0.0,nullptr,
+			NextOrder.bAbsolutePos))
 		{
 			for (URTSCommandSubsystem* Owner : GetWorldCommandOwners(this))
 			{
@@ -756,7 +786,7 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 	bool bCanInterrupt,
 	ERTSMoveNavigationScale NavigationScale,
 	const FRTSCommandTasksPrepared& TasksPrepared, float AcceptanceRadiusOverride,
-	bool* bNavigationRejected)
+	bool* bNavigationRejected, bool bAbsolutePos)
 {
 	// Auto remains unresolved so the original provider compares tactical/city
 	// route costs. Explicit Strategic remains the caller's navigation parameter.
@@ -936,6 +966,10 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 		if (Batch.Entities.IsEmpty()) continue;
 		FMBMoveGoal Goal;
 		Goal.GoalType = EMBMoveGoalType::Location;
+		if (bAbsolutePos)
+		{
+			Goal.GoalZMode = EMBGoalZMode::Absolute;
+		}
 		if (bUseFormation && bSharedFormationCenter)
 		{
 			// Slots from the single global formation, looked up by handle so the
