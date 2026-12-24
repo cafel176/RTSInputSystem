@@ -1,6 +1,9 @@
 // Copyright 2026 Winyunq All Rights Reserved.
 #include "UI/RTSStrategyCursorWidgets.h"
 
+#include "RTSMinimalPlayerController.h"
+#include "RTSStrategyCursor.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
 #include "Rendering/Texture2DResource.h"
@@ -411,7 +414,7 @@ FRTSStrategyCursorSet::~FRTSStrategyCursorSet()
 	Entries.Reset();
 }
 
-void FRTSStrategyCursorSet::Install(UGameViewportClient& ViewportClient, const float WidgetSizePx)
+void FRTSStrategyCursorSet::Install(UGameViewportClient& ViewportClient, const float WidgetSizePx, APlayerController* PlayerController)
 {
 	using namespace RTSStrategyCursors;
 
@@ -496,6 +499,20 @@ void FRTSStrategyCursorSet::Install(UGameViewportClient& ViewportClient, const f
 				.Visibility(EVisibility::HitTestInvisible)
 				.Image(&Entry.Brush)
 			];
+		// Both edge scrolling and entity aiming use the Custom cursor. Keep their
+		// shared slot bound to this local player for the lifetime of the cursor set.
+		if (ARTSMinimalPlayerController* Controller = Cast<ARTSMinimalPlayerController>(PlayerController))
+		{
+			const TWeakObjectPtr<ARTSMinimalPlayerController> WeakController(Controller);
+			Entry.Widget = SNew(SWidgetSwitcher)
+				.Visibility(EVisibility::HitTestInvisible)
+				.WidgetIndex_Lambda([WeakController]()
+				{
+					return WeakController.IsValid() && WeakController->IsCameraLockedToEntity() ? 1 : 0;
+				})
+				+ SWidgetSwitcher::Slot()[Entry.Widget.ToSharedRef()]
+				+ SWidgetSwitcher::Slot()[SNew(SRTSStrategyCursor).Style(ERTSStrategyCursorStyle::Aim)];
+		}
 		ViewportClient.SetSoftwareCursorWidget(EMouseCursor::Custom, Entry.Widget);
 	}
 	CurrentScrollDir = FIntPoint::ZeroValue;

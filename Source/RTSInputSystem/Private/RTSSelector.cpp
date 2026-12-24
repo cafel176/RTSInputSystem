@@ -4,7 +4,14 @@
 #include "UI/RTSStrategyCursorWidgets.h"
 
 #include "DataAssets/MassBattleAgentConfigDataAsset.h"
-#include "Rendering/MassBattleAgentRenderer.h"
+#include "RTSBattleRenderers.h"
+#include "RTSInputRouter.h"
+#include "RTSInputState.h"
+#include "RTSMinimalPlayerController.h"
+#include "Interfaces/RTSCommandInterface.h"
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+#include "VarSystem/MassBattleGlobalVarFunctionLibrary.h"
+#endif
 #include "Components/SceneComponent.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
@@ -37,15 +44,12 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Application/SlateUser.h"
 #include "Widgets/SViewport.h"
-#include "Rendering/MassBattleFxRenderer.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "ProceduralMeshComponent.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/StaticMesh.h"
 #include "HAL/IConsoleManager.h"
-#include "Rendering/DrawElements.h"
-#include "Widgets/SLeafWidget.h"
 #include "MassAPISubsystem.h"
 #include "Fragments/Team.h"
 
@@ -77,10 +81,10 @@ static TAutoConsoleVariable<int32> CVarRTSGroundCommandPulse(
 	TEXT("Event-submitted right-click ground marker. 0=off, 1=use project settings."),
 	ECVF_Default);
 
-class FRTSSelectorInputProcessor final : public IInputProcessor
+class FRTSStandaloneInputProcessor final : public IInputProcessor
 {
 public:
-	explicit FRTSSelectorInputProcessor(URTSSelector* InSelector)
+	explicit FRTSStandaloneInputProcessor(URTSSelector* InSelector)
 		: Selector(InSelector)
 	{
 	}
@@ -164,150 +168,6 @@ private:
 
 namespace
 {
-	enum class ERTSStrategyCursorStyle : uint8
-	{
-		Normal,
-		Selectable,
-		Targeting
-	};
-
-	class SRTSStrategyCursor final : public SLeafWidget
-	{
-	public:
-		SLATE_BEGIN_ARGS(SRTSStrategyCursor)
-			: _Style(ERTSStrategyCursorStyle::Normal)
-		{
-			_Visibility = EVisibility::HitTestInvisible;
-		}
-			SLATE_ARGUMENT(ERTSStrategyCursorStyle, Style)
-		SLATE_END_ARGS()
-
-		void Construct(const FArguments& InArgs)
-		{
-			Style = InArgs._Style;
-		}
-
-		virtual FVector2D ComputeDesiredSize(float) const override
-		{
-			// SViewport centers software cursor widgets on the actual cursor
-			// position. The pointer tip below is therefore drawn at this
-			// widget's exact center so selection rays and clicks land there.
-			return FVector2D(44.0f, 44.0f);
-		}
-
-		virtual int32 OnPaint(
-			const FPaintArgs& Args,
-			const FGeometry& AllottedGeometry,
-			const FSlateRect& MyCullingRect,
-			FSlateWindowElementList& OutDrawElements,
-			int32 LayerId,
-			const FWidgetStyle& InWidgetStyle,
-			bool bParentEnabled) const override
-		{
-			(void)Args;
-			(void)MyCullingRect;
-			(void)InWidgetStyle;
-			(void)bParentEnabled;
-
-			const FPaintGeometry PaintGeometry = AllottedGeometry.ToPaintGeometry();
-			const FVector2f Hotspot(22.0f, 22.0f);
-			const FLinearColor Accent =
-				Style == ERTSStrategyCursorStyle::Selectable
-					? FLinearColor(0.24f, 1.0f, 0.44f, 1.0f)
-					: (Style == ERTSStrategyCursorStyle::Targeting
-						? FLinearColor(1.0f, 0.34f, 0.10f, 1.0f)
-						: FLinearColor(0.78f, 0.90f, 0.98f, 1.0f));
-			const FLinearColor EdgeColor(0.015f, 0.025f, 0.045f, 0.98f);
-
-			// Compact asymmetric RTS pointer. The first/last point is the exact
-			// input hotspot; the body grows down-right like a conventional
-			// cursor without visually displacing the click point.
-			const TArray<FVector2f> Arrow =
-			{
-				Hotspot,
-				FVector2f(23.2f, 38.0f),
-				FVector2f(27.6f, 34.0f),
-				FVector2f(32.3f, 42.0f),
-				FVector2f(36.2f, 39.8f),
-				FVector2f(31.5f, 31.8f),
-				FVector2f(40.0f, 30.4f),
-				Hotspot
-			};
-			TArray<FVector2f> ShadowArrow;
-			ShadowArrow.Reserve(Arrow.Num());
-			for (const FVector2f& Point : Arrow)
-			{
-				ShadowArrow.Add(Point + FVector2f(1.25f, 1.5f));
-			}
-
-			FSlateDrawElement::MakeLines(
-				OutDrawElements,
-				LayerId,
-				PaintGeometry,
-				MoveTemp(ShadowArrow),
-				ESlateDrawEffect::None,
-				FLinearColor(0.0f, 0.0f, 0.0f, 0.72f),
-				true,
-				7.0f);
-			FSlateDrawElement::MakeLines(
-				OutDrawElements,
-				LayerId + 1,
-				PaintGeometry,
-				Arrow,
-				ESlateDrawEffect::None,
-				EdgeColor,
-				true,
-				5.5f);
-			FSlateDrawElement::MakeLines(
-				OutDrawElements,
-				LayerId + 2,
-				PaintGeometry,
-				Arrow,
-				ESlateDrawEffect::None,
-				Accent,
-				true,
-				2.7f);
-
-			if (Style != ERTSStrategyCursorStyle::Normal)
-			{
-				// Three restrained acquisition corners make the selectable
-				// state readable while leaving the down-right pointer body
-				// and its exact hotspot unobstructed.
-				const TArray<TArray<FVector2f>> AcquisitionCorners =
-				{
-					{ Hotspot + FVector2f(-5.0f, -10.0f), Hotspot + FVector2f(-10.0f, -10.0f), Hotspot + FVector2f(-10.0f, -5.0f) },
-					{ Hotspot + FVector2f(5.0f, -10.0f), Hotspot + FVector2f(10.0f, -10.0f), Hotspot + FVector2f(10.0f, -5.0f) },
-					{ Hotspot + FVector2f(-10.0f, 5.0f), Hotspot + FVector2f(-10.0f, 10.0f), Hotspot + FVector2f(-5.0f, 10.0f) }
-				};
-				for (const TArray<FVector2f>& Corner : AcquisitionCorners)
-				{
-					FSlateDrawElement::MakeLines(
-						OutDrawElements,
-						LayerId + 3,
-						PaintGeometry,
-						Corner,
-						ESlateDrawEffect::None,
-						EdgeColor,
-						true,
-						4.5f);
-					FSlateDrawElement::MakeLines(
-						OutDrawElements,
-						LayerId + 4,
-						PaintGeometry,
-						Corner,
-						ESlateDrawEffect::None,
-						Accent,
-						true,
-						1.8f);
-				}
-			}
-			return LayerId + 4;
-		}
-
-	private:
-		ERTSStrategyCursorStyle Style = ERTSStrategyCursorStyle::Normal;
-	};
-
 	const FName LegacyBuildPlacementSurfaceComponentName(TEXT("RTSHashGridSelectionSurface"));
 	const FName BuildPlacementFootprintComponentName(TEXT("RTSBuildPlacementFootprintCells"));
 	const FName BuildPlacementModelComponentName(TEXT("RTSBuildPlacementModel"));
@@ -802,14 +662,14 @@ URTSSelector::URTSSelector(): PlayerController(nullptr), HUD(nullptr), bIsSelect
 
 	// Add defaults for input actions
 	static ConstructorHelpers::FObjectFinder<UInputAction>
-		BeginSelectionActionFinder(TEXT("/RTSInputSystem/Inputs/BeginSelection"));
+		BeginSelectionActionFinder(TEXT("/RTSInputSystem/Inputs/IA_MouseLeftBtn"));
 	static ConstructorHelpers::FObjectFinder<UInputMappingContext>
 		InputMappingContextFinder(TEXT("/RTSInputSystem/Inputs/RTSInputSystemInputs"));
 	this->BeginSelection = BeginSelectionActionFinder.Object;
 	this->InputMappingContext = InputMappingContextFinder.Object;
 
 	static ConstructorHelpers::FObjectFinder<UInputAction>
-		IssueCommandActionFinder(TEXT("/RTSInputSystem/Inputs/IssueCommand"));
+		IssueCommandActionFinder(TEXT("/RTSInputSystem/Inputs/IA_MouseRightBtn"));
 	if (IssueCommandActionFinder.Succeeded())
 	{
 		this->IssueCommandAction = IssueCommandActionFinder.Object;
@@ -826,12 +686,16 @@ void URTSSelector::BeginPlay()
 	if (NetMode != NM_DedicatedServer)
 	{
 		this->CollectComponentDependencyReferences();
-		this->RegisterSelectionInputProcessor();
-		this->InstallStrategyMouseCursors();
-		this->EnsureSelectionFxRenderer();
-		this->BindInputMappingContext();
-		this->BindInputActions();
-		this->RegisterControlGroupHotkeys();
+		// A routed controller owns input registration. Legacy controllers still bind the selector directly.
+		if (PlayerController && !PlayerController->FindComponentByClass<URTSInputRouter>())
+		{
+			RegisterSelectionInputProcessor();
+			BindInputMappingContext();
+			BindInputActions();
+			RegisterControlGroupHotkeys();
+		}
+		InstallStrategyMouseCursors();
+		EnsureSelectionFxRenderer();
 		this->TryBindTopSelectButtons();
 		if (UGameViewportSubsystem* ViewportSubsystem =
 			UGameViewportSubsystem::Get())
@@ -1176,7 +1040,7 @@ void URTSSelector::RegisterSelectionInputProcessor()
 		return;
 	}
 	SelectionInputProcessor =
-		MakeShared<FRTSSelectorInputProcessor>(this);
+		MakeShared<FRTSStandaloneInputProcessor>(this);
 	FSlateApplication::Get().RegisterInputPreProcessor(
 		SelectionInputProcessor);
 }
@@ -1257,9 +1121,46 @@ void URTSSelector::HandlePointerMoved()
 	}
 }
 
+bool URTSSelector::IsCameraLockedToEntity() const
+{
+	ARTSMinimalPlayerController* Controller = Cast<ARTSMinimalPlayerController>(PlayerController);
+	return Controller && Controller->IsCameraLockedToEntity();
+}
+
+void URTSSelector::HandleMouseRightPressed()
+{
+	RightPressPos.Reset();
+	FVector2D MousePosition;
+	if (PlayerController && !RTSInputState::IsMouseOverUI(PlayerController)
+		&& PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y))
+	{
+		RightPressPos = MousePosition;
+	}
+}
+
+void URTSSelector::HandleMouseRightReleased()
+{
+	// A camera drag, an unpaired release or a click started on UI must not issue a command.
+	const TOptional<FVector2D> Press = RightPressPos;
+	RightPressPos.Reset();
+	FVector2D MousePosition;
+	if (Press.IsSet() && PlayerController
+		&& PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y)
+		&& FVector2D::Distance(Press.GetValue(), MousePosition) < 5.0)
+	{
+		OnIssueCommand();
+	}
+}
+
 void URTSSelector::RefreshPointerWorldState(
 	const FVector2D& ScreenPosition)
 {
+	const URTSInputRouter* Router = PlayerController ? PlayerController->FindComponentByClass<URTSInputRouter>() : nullptr;
+	if (IsCameraLockedToEntity() || (Router && Router->GetInputMode() != ERTSInputMode::Normal))
+	{
+		ClearSelectableHoverPreview(false);
+		return;
+	}
 	if (bIsSelecting)
 	{
 		UpdateSelectionAtScreenPosition(ScreenPosition);
@@ -1285,6 +1186,11 @@ void URTSSelector::UpdateSelectionAtScreenPosition(
 	{
 		return;
 	}
+	if (!CanUseSelectionInput())
+	{
+		CancelSelectionGesture();
+		return;
+	}
 	SelectionEnd = ScreenPosition;
 	if (IsValid(HUD))
 	{
@@ -1294,7 +1200,12 @@ void URTSSelector::UpdateSelectionAtScreenPosition(
 
 void URTSSelector::CollectComponentDependencyReferences()
 {
-	if (const auto PlayerControllerRef = UGameplayStatics::GetPlayerController(this->GetWorld(), 0))
+	APlayerController* PlayerControllerRef = Cast<APlayerController>(GetOwner());
+	if (!PlayerControllerRef)
+	{
+		PlayerControllerRef = UGameplayStatics::GetPlayerController(GetWorld(), 0);
+	}
+	if (PlayerControllerRef)
 	{
 		this->PlayerController = PlayerControllerRef;
 		this->HUD = Cast<ARTSHUD>(PlayerControllerRef->GetHUD());
@@ -1316,70 +1227,37 @@ void URTSSelector::CollectComponentDependencyReferences()
 
 void URTSSelector::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 {
-	if (const auto InputComponent = Cast<UEnhancedInputComponent>(PlayerInputComponent))
+	if (GetOwner() && GetOwner()->FindComponentByClass<URTSInputRouter>())
 	{
-		InputComponent->BindAction(this->BeginSelection, ETriggerEvent::Started, this, &URTSSelector::OnSelectionStart);
-		InputComponent->BindAction(this->BeginSelection, ETriggerEvent::Completed, this, &URTSSelector::OnSelectionEnd);
-		InputComponent->BindAction(this->BeginSelection, ETriggerEvent::Canceled, this, &URTSSelector::OnSelectionEnd);
-		if (this->IssueCommandAction)
+		return;
+	}
+	if (UEnhancedInputComponent* InputComponent = Cast<UEnhancedInputComponent>(PlayerInputComponent))
+	{
+		if (BeginSelection)
 		{
-			InputComponent->BindAction(this->IssueCommandAction, ETriggerEvent::Started, this, &URTSSelector::OnIssueCommand);
+			InputComponent->BindAction(BeginSelection, ETriggerEvent::Started, this, &URTSSelector::OnSelectionStart);
+			InputComponent->BindAction(BeginSelection, ETriggerEvent::Completed, this, &URTSSelector::OnSelectionEnd);
+			InputComponent->BindAction(BeginSelection, ETriggerEvent::Canceled, this, &URTSSelector::OnSelectionEnd);
+		}
+		if (IssueCommandAction)
+		{
+			InputComponent->BindAction(IssueCommandAction, ETriggerEvent::Started, this,
+				static_cast<void (URTSSelector::*)(const FInputActionValue&)>(&URTSSelector::OnIssueCommand));
 		}
 	}
 }
 
 void URTSSelector::BindInputActions()
 {
-	if (!PlayerController || !BeginSelection)
+	if (!PlayerController)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[RTSSelector] Selection input was not bound because the player controller or input action is unavailable."));
 		return;
 	}
-
-	if (const auto EnhancedInputComponent = Cast<UEnhancedInputComponent>(this->PlayerController->InputComponent))
+	if (!IssueCommandAction)
 	{
-		EnhancedInputComponent->BindAction(
-			this->BeginSelection,
-			ETriggerEvent::Started,
-			this,
-			&URTSSelector::OnSelectionStart
-		);
-
-		EnhancedInputComponent->BindAction(
-			this->BeginSelection,
-			ETriggerEvent::Completed,
-			this,
-			&URTSSelector::OnSelectionEnd
-		);
-
-		EnhancedInputComponent->BindAction(
-			this->BeginSelection,
-			ETriggerEvent::Canceled,
-			this,
-			&URTSSelector::OnSelectionEnd
-		);
-
-		if (!this->IssueCommandAction)
-		{
-			// Dynamically load it in case the CDO failed to find it during editor startup
-			this->IssueCommandAction = Cast<UInputAction>(StaticLoadObject(UInputAction::StaticClass(), nullptr, TEXT("/Script/EnhancedInput.InputAction'/RTSInputSystem/Inputs/IssueCommand.IssueCommand'")));
-		}
-
-		if (this->IssueCommandAction)
-		{
-			UE_LOG(LogTemp, Warning, TEXT("[RTSSelector] IssueCommandAction BOUND SUCCESSFULLY!"));
-			EnhancedInputComponent->BindAction(
-				this->IssueCommandAction,
-				ETriggerEvent::Started,
-				this,
-				&URTSSelector::OnIssueCommand
-			);
-		}
-		else
-		{
-			UE_LOG(LogTemp, Error, TEXT("[RTSSelector] IssueCommandAction is NULL! Ensure it exists at /RTSInputSystem/Inputs/IssueCommand"));
-		}
+		IssueCommandAction = LoadObject<UInputAction>(nullptr, TEXT("/RTSInputSystem/Inputs/IA_MouseRightBtn.IA_MouseRightBtn"));
 	}
+	SetupPlayerInputComponent(PlayerController->InputComponent);
 }
 
 void URTSSelector::RegisterControlGroupHotkeys()
@@ -1475,9 +1353,9 @@ void URTSSelector::HandleControlGroupHotkey(int32 GroupIndex)
 		return;
 	}
 
-	const bool bControlDown = PlayerController->IsInputKeyDown(EKeys::LeftControl) || PlayerController->IsInputKeyDown(EKeys::RightControl);
-	const bool bShiftDown = PlayerController->IsInputKeyDown(EKeys::LeftShift) || PlayerController->IsInputKeyDown(EKeys::RightShift);
-	const bool bAltDown = PlayerController->IsInputKeyDown(EKeys::LeftAlt) || PlayerController->IsInputKeyDown(EKeys::RightAlt);
+	const bool bControlDown = RTSInputState::IsCtrlDown(PlayerController);
+	const bool bShiftDown = RTSInputState::IsShiftDown(PlayerController);
+	const bool bAltDown = RTSInputState::IsAltDown(PlayerController);
 
 	if (bAltDown)
 	{
@@ -1553,7 +1431,7 @@ void URTSSelector::InstallStrategyMouseCursors()
 	{
 		StrategyCursors = MakeShared<FRTSStrategyCursorSet>();
 	}
-	StrategyCursors->Install(*ViewportClient, Settings->StrategyMouseCursorSize);
+	StrategyCursors->Install(*ViewportClient, Settings->StrategyMouseCursorSize, PlayerController);
 
 	PlayerController->bShowMouseCursor = true;
 	PlayerController->DefaultMouseCursor = EMouseCursor::Default;
@@ -1597,6 +1475,11 @@ void URTSSelector::RestoreStrategyMouseCursors()
 
 void URTSSelector::SetEdgeScrollDirection(const FIntPoint& ScreenDir)
 {
+	if (IsCameraLockedToEntity())
+	{
+		ActiveEdgeScrollDirection = FIntPoint::ZeroValue;
+		return;
+	}
 	const FIntPoint Clamped(FMath::Clamp(ScreenDir.X, -1, 1), FMath::Clamp(ScreenDir.Y, -1, 1));
 	if (ActiveEdgeScrollDirection == Clamped)
 	{
@@ -1677,7 +1560,7 @@ void URTSSelector::ClearSelectableHoverPreview(
 	HoveredMassEntity.Reset();
 	bCursorOverSelectable = false;
 	bHoverVisualApplied = false;
-	if (bRestoreDefaultCursor && PlayerController && !bIsTargeting)
+	if (bRestoreDefaultCursor && PlayerController && !bIsTargeting && !IsCameraLockedToEntity())
 	{
 		PlayerController->CurrentMouseCursor = EMouseCursor::Default;
 	}
@@ -1761,7 +1644,13 @@ void URTSSelector::UpdateSelectableHoverPreview(
 		}
 	}
 
-	bCursorOverSelectable = bHasSelectable;
+	const bool bAttackMoveHeld = RTSInputState::IsCtrlDown(PlayerController);
+	bCursorOverSelectable = bHasSelectable || bAttackMoveHeld;
+	if (bAttackMoveHeld && Settings->bEnableStrategyMouseCursor)
+	{
+		PlayerController->CurrentMouseCursor = EMouseCursor::Crosshairs;
+		return;
+	}
 	switch (Relation)
 	{
 	case ERTSPointerHoverRelation::Friendly:
@@ -1859,7 +1748,7 @@ void URTSSelector::CancelTargeting()
 	bIsTargeting = false  ;
 	PendingCommandTag = FGameplayTag::EmptyTag;
 	PendingTargetType = ERTSCommandTargetType::Location;
-	if (PlayerController)
+	if (PlayerController && !IsCameraLockedToEntity())
 	{
 		PlayerController->CurrentMouseCursor = EMouseCursor::Default;
 	}
@@ -1878,9 +1767,7 @@ void URTSSelector::CancelTargeting()
 
 bool URTSSelector::IsCommandQueueModifierDown() const
 {
-	return PlayerController
-		&& (PlayerController->IsInputKeyDown(EKeys::LeftShift)
-			|| PlayerController->IsInputKeyDown(EKeys::RightShift));
+	return RTSInputState::IsShiftDown(PlayerController);
 }
 
 bool URTSSelector::CommitPendingTargetingAtCursor()
@@ -1941,120 +1828,120 @@ bool URTSSelector::CommitPendingTargetingAtWorldLocation(FVector WorldLocation)
 	return true;
 }
 
-bool URTSSelector::ResolveSmartCommandHit(FHitResult& OutHit,  FEntityHandle& OutEntityTarget, bool& bOutHostileUnitTarget) const
+bool URTSSelector::ResolveSmartCommandHit(
+	FHitResult& OutHit, FEntityHandle& OutEntityTarget, bool& bOutHostileUnitTarget) const
 {
-	OutHit = FHitResult ();
-		OutEntityTarget = FEntityHandle ();
+	OutHit = FHitResult();
+	OutEntityTarget.Reset();
 	bOutHostileUnitTarget = false;
-	if (!PlayerController || !GetWorld() || !PlayerController->PlayerCameraManager )
-	
+	if (!PlayerController || !GetWorld() || !PlayerController->PlayerCameraManager)
+	{
 		return false;
-	
-	const bool bUnitTargetOnly =
-		 bIsTargeting && PendingTargetType == ERTSCommandTargetType::TargetActor;
+	}
+
+	FVector2D MousePosition;
+	if (!PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y))
+	{
+		return false;
+	}
+
+	const bool bUnitTargetOnly = bIsTargeting && PendingTargetType == ERTSCommandTargetType::TargetActor;
 	const bool bAcceptAnyUnit = bUnitTargetOnly
-	        || (bIsTargeting && PendingTargetType == ERTSCommandTargetType::LocationOrTarget)
-	;
-		FVector2D MousePosition = FVector2D::ZeroVector;
-		if (!PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y)
-			)
-		
-			return false;
-		
-		const URTSInputPanelSettings* Settings = GetDefault<URTSInputPanelSettings>();
-		const float HalfSize = FMath::Clamp(
-			Settings ? Settings->SelectionClickHalfSizePixels : 3.0f,
-			1.0f,
-			12.0f);
-		FViewTracePoints TracePoints;
-		TracePoints.ViewPoint = PlayerController->PlayerCameraManager->GetCameraLocation();
-		auto AddSelectionPoint = [this, &TracePoints](const float X, const float Y)
+		|| (bIsTargeting && PendingTargetType == ERTSCommandTargetType::LocationOrTarget);
+	ULocalPlayer* Player = PlayerController->GetLocalPlayer();
+	URTSSelectionSubsystem* SelectionSubsystem = Player ? Player->GetSubsystem<URTSSelectionSubsystem>() : nullptr;
+	const int32 LocalTeam = SelectionSubsystem ? SelectionSubsystem->GetPlayerTeamIndex() : INDEX_NONE;
+	const auto IsEnemy = [LocalTeam](int32 HitTeam)
+	{
+		return LocalTeam != INDEX_NONE && LocalTeam != 127 && HitTeam != INDEX_NONE && HitTeam != LocalTeam;
+	};
+
+	// Resolve Mass once, including non-hostile targets for project-specific actions.
+	const URTSInputPanelSettings* Settings = GetDefault<URTSInputPanelSettings>();
+	const float HalfSize = FMath::Clamp(Settings ? Settings->SelectionClickHalfSizePixels : 3.0f, 1.0f, 12.0f);
+	FViewTracePoints TracePoints;
+	TracePoints.ViewPoint = PlayerController->PlayerCameraManager->GetCameraLocation();
+	auto AddSelectionPoint = [this, &TracePoints](float X, float Y)
+	{
+		FVector WorldPosition, WorldDirection;
+		if (PlayerController->DeprojectScreenPositionToWorld(X, Y, WorldPosition, WorldDirection))
 		{
-			FVector WorldPosition = FVector::ZeroVector;
-			FVector WorldDirection = FVector::ForwardVector;
-			if (PlayerController->DeprojectScreenPositionToWorld(
-				X, Y, WorldPosition, WorldDirection))
-			{
-				TracePoints.SelectionPoints.Add(
-					WorldPosition + WorldDirection * 100000.0f);
-			}
-		};
-		AddSelectionPoint(MousePosition.X - HalfSize, MousePosition.Y - HalfSize);
-		AddSelectionPoint(MousePosition.X - HalfSize, MousePosition.Y + HalfSize);
-		AddSelectionPoint(MousePosition.X + HalfSize, MousePosition.Y + HalfSize);
-		AddSelectionPoint(MousePosition.X + HalfSize, MousePosition.Y - HalfSize);
-		if (TracePoints.SelectionPoints.Num() != 4)
-		
-			return false;
-		
+			TracePoints.SelectionPoints.Add(WorldPosition + WorldDirection * 100000.0f);
+		}
+	};
+	AddSelectionPoint(MousePosition.X - HalfSize, MousePosition.Y - HalfSize);
+	AddSelectionPoint(MousePosition.X - HalfSize, MousePosition.Y + HalfSize);
+	AddSelectionPoint(MousePosition.X + HalfSize, MousePosition.Y + HalfSize);
+	AddSelectionPoint(MousePosition.X + HalfSize, MousePosition.Y - HalfSize);
+	if (TracePoints.SelectionPoints.Num() == 4)
+	{
 		bool bHitMass = false;
 		TArray<FTraceResult> Results;
-		UMassBattleFuncLib::ViewTraceForAgents(
-			PlayerController,
-			bHitMass,
-			Results,
-			1,
-			TracePoints,
-			false,
-			FVector::ZeroVector,
-			1.0f,
-			ESortMode::NearToFar,
-			TracePoints.ViewPoint);
-		if ( bHitMass && ! Results.IsEmpty())
+		UMassBattleFuncLib::ViewTraceForAgents(PlayerController, bHitMass, Results, 1, TracePoints, false,
+			FVector::ZeroVector, 1.0f, ESortMode::NearToFar, TracePoints.ViewPoint);
+		if (bHitMass && !Results.IsEmpty())
 		{
-			
-		const FTraceResult& Result = Results[0];
-		 UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(this);
-		        const FTeam* Team = Mass && Mass->IsValid(Result.Entity)
-		            ? Mass->GetFragmentPtr<FTeam>(Result.Entity) : nullptr;
-		        ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer();
-		        const URTSSelectionSubsystem* Selection = LocalPlayer
-		            ? LocalPlayer->GetSubsystem<URTSSelectionSubsystem>() : nullptr;
-		        const int32 PlayerTeam = Selection ? Selection->GetPlayerTeamIndex() : INDEX_NONE;
-		        bOutHostileUnitTarget = Team && PlayerTeam != INDEX_NONE
-		            && Team->index != INDEX_NONE && Team->index != PlayerTeam;
-		        // Allow right-click smart-target handlers (e.g. resume building site, load transport)
-		        // to receive non-hostile entity hits when a listener is bound.
-		        if (bAcceptAnyUnit || bOutHostileUnitTarget ||
-		            (!bIsTargeting && URTSSelectionSubsystem::OnHandleMassTargetCommand().IsBound()))
-		        { OutEntityTarget =
-			 Result.Entity;
-		OutHit.bBlockingHit = true ;
-		            OutHit.Location = Result.EntityLocation;
-		            OutHit.ImpactPoint = OutHit.Location ;
-		return true;
-	 } }
-	 if (bUnitTargetOnly) return false; FVector RayOrigin = FVector::ZeroVector;
-	FVector RayDirection = FVector::ForwardVector;
-	if (!PlayerController->DeprojectMousePositionToWorld(RayOrigin, RayDirection))
-	
+			const FTraceResult& Result = Results[0];
+			UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(this);
+			const FTeam* Team = Mass && Mass->IsValid(Result.Entity)
+				? Mass->GetFragmentPtr<FTeam>(Result.Entity) : nullptr;
+			bOutHostileUnitTarget = Team && IsEnemy(Team->index);
+			if (bAcceptAnyUnit || bOutHostileUnitTarget ||
+				(!bIsTargeting && URTSSelectionSubsystem::OnHandleMassTargetCommand().IsBound()))
+			{
+				OutEntityTarget = Result.Entity;
+				OutHit.bBlockingHit = true;
+				OutHit.Location = Result.EntityLocation;
+				OutHit.ImpactPoint = OutHit.Location;
+				return true;
+			}
+		}
+	}
+	if (bUnitTargetOnly)
+	{
 		return false;
-	
+	}
 
-	const URTSInputPanelSettings* TraceSettings = GetDefault<URTSInputPanelSettings>();
-	const float SmartCommandTraceDistance = TraceSettings ? TraceSettings->SmartCommandTraceDistance : 1000000.0f;
+	FVector RayOrigin, RayDirection;
+	if (!PlayerController->DeprojectMousePositionToWorld(RayOrigin, RayDirection))
+	{
+		return false;
+	}
+	const float SmartCommandTraceDistance = Settings ? Settings->SmartCommandTraceDistance : 1000000.0f;
 	const FVector RayEnd = RayOrigin + RayDirection * SmartCommandTraceDistance;
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(RTSSmartCommand), true);
 	QueryParams.bReturnPhysicalMaterial = false;
 
-	
+	for (int32 Pass = 0; Pass < 32; ++Pass)
+	{
 		FHitResult Candidate;
-		if (GetWorld()->LineTraceSingleByChannel(
-			Candidate,
-			RayOrigin,
-			RayEnd,
-			ECC_Visibility,
-			QueryParams))
+		if (!GetWorld()->LineTraceSingleByChannel(Candidate, RayOrigin, RayEnd, ECC_Visibility, QueryParams))
 		{
-			
-			// Mass unit targets are resolved by the selection query above.
-			// Only location commands reach this terrain fallback.
-			// The terrain hit supplies a position, never a unit target.
-			OutHit = Candidate;
-			        return true;
+			break;
 		}
-
-		
+		AActor* Actor = Candidate.GetActor();
+		const UMassBattleAgentComponent* Proxy = Actor ? Actor->FindComponentByClass<UMassBattleAgentComponent>() : nullptr;
+		const URTSSelectable* Selectable = Actor ? Actor->FindComponentByClass<URTSSelectable>() : nullptr;
+		const int32 HitTeam = Proxy ? Proxy->TeamIndex : (Selectable ? Selectable->TeamIndex : INDEX_NONE);
+		if (!bIsTargeting && IsEnemy(HitTeam))
+		{
+			OutHit = Candidate;
+			bOutHostileUnitTarget = true;
+			if (Proxy)
+			{
+				OutEntityTarget = Proxy->GetEntityHandle();
+			}
+			return true;
+		}
+		if (!bIsTargeting && (Proxy || Selectable || (Actor && SelectionSubsystem && SelectionSubsystem->IsActorSelected(Actor))))
+		{
+			// Friendly unit proxies do not block the terrain behind them.
+			QueryParams.AddIgnoredActor(Actor);
+			continue;
+		}
+		OutHit = Candidate;
+		return true;
+	}
 
 	// Empty sky still has a meaningful strategic-map destination. This keeps a
 	// context command composable even when no collision primitive occupies the cell.
@@ -2076,103 +1963,192 @@ bool URTSSelector::ResolveSmartCommandHit(FHitResult& OutHit,  FEntityHandle& Ou
 
 void URTSSelector::OnIssueCommand(const FInputActionValue& Value)
 {
-	 (void)Value; if (!PlayerController) return;
-
+	(void)Value;
+	if (!PlayerController || RTSInputState::IsMouseOverUI(PlayerController))
+	{
+		return;
+	}
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	const URTSInputRouter* Router = PlayerController->FindComponentByClass<URTSInputRouter>();
+	if (Router && Router->UsesExternalInputSetup()
+		&& !UMassBattleGlobalVarFunctionLibrary::GetCanAcceptOrder(this))
+	{
+		return;
+	}
+#endif
 	if (bIsTargeting)
 	{
 		if (bIsHashGridSelecting)
 		{
 			CancelHashGridSelection();
-			return ;
-			        }
-			        FHitResult Hit;
-			        if (PendingTargetType != ERTSCommandTargetType::TargetActor)
-			        {
-			            PlayerController->GetHitResultUnderCursor(ECC_Visibility, false, Hit) ;
 		}
-
-		if (IssuePendingTargetingCommand(Hit) && !IsCommandQueueModifierDown())
+		else
 		{
-			CancelTargeting();
+			CommitPendingTargetingAtCursor();
 		}
 		return;
 	}
 
-	 FEntityHandle CommandEntityTarget; bool bHostileUnitTarget = false;
-	FHitResult CommandHit;
-	if (ResolveSmartCommandHit(CommandHit , CommandEntityTarget , bHostileUnitTarget))
+	ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer();
+	URTSSelectionSubsystem* Selection = LocalPlayer ? LocalPlayer->GetSubsystem<URTSSelectionSubsystem>() : nullptr;
+	FEntityHandle Target;
+	FHitResult Hit;
+	bool bHostile = false;
+	if (!Selection || !ResolveSmartCommandHit(Hit, Target, bHostile))
 	{
-		ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer();URTSSelectionSubsystem* SelectionSubsystem =  LocalPlayer
-			            ? LocalPlayer->GetSubsystem<URTSSelectionSubsystem>() : nullptr;
-			        if (SelectionSubsystem )
-			{
-				// Let domain smart-target handlers consume right-clicks on friendly/neutral entities
-				// (e.g. enter transport, resume construction site) before falling back to Move/Attack.
-				bool bConsumed = false;
-				if (CommandEntityTarget.IsSet())
-				{
-					const auto Tag = FGameplayTag::RequestGameplayTag(bHostileUnitTarget
-						? FName(TEXT("RTS.Command.Attack")) : FName(TEXT("RTS.Command.Move")), false);
-					FRTSSelectionView View = SelectionSubsystem->GetSelectionView();
-					View.bQueueCommand = IsCommandQueueModifierDown();
-					URTSSelectionSubsystem::OnHandleMassTargetCommand().Broadcast(
-						SelectionSubsystem, Tag, CommandEntityTarget, View, bConsumed);
-				}
-				if (bConsumed)
-				{
-					ShowGroundCommandFeedback(CommandHit.Location, false, CommandHit.ImpactNormal, true);
-					CancelTargeting();
-					return;
-				}
-				if (bHostileUnitTarget &&  CommandEntityTarget.IsSet())
-								{
-									ShowGroundCommandFeedback(CommandHit.Location, true, CommandHit.ImpactNormal, true);
-									SelectionSubsystem->IssueCommandWithEntityTarget(FGameplayTag::RequestGameplayTag(FName("RTS.Command.Attack"), false), CommandEntityTarget);
-								}
-								else 
-				{
-					SelectionSubsystem->IssueCommandWithLocation( FGameplayTag::RequestGameplayTag(FName("RTS.Command.Move"), false), CommandHit.Location, IsCommandQueueModifierDown());
-				
-			}
+		return;
+	}
+
+	const bool bQueue = IsCommandQueueModifierDown();
+	const FGameplayTag Move = FGameplayTag::RequestGameplayTag(FName(TEXT("RTS.Command.Move")), false);
+	const FGameplayTag Attack = FGameplayTag::RequestGameplayTag(FName(TEXT("RTS.Command.Attack")), false);
+	if (Target.IsSet())
+	{
+		// Let project handlers consume smart targets before dispatching a native order.
+		bool bConsumed = false;
+		FRTSSelectionView View = Selection->GetSelectionView();
+		View.bQueueCommand = bQueue;
+		URTSSelectionSubsystem::OnHandleMassTargetCommand().Broadcast(
+			Selection, bHostile ? Attack : Move, Target, View, bConsumed);
+		if (bConsumed)
+		{
+			ShowGroundCommandFeedback(Hit.Location, false, Hit.ImpactNormal, true);
+			CancelTargeting();
+			return;
 		}
 	}
 
-	CancelTargeting(); // 普通右键结束后清理瞄准状态。
-	// 右键输入 → 瞄准中提交原命令 / 平时按命中发移动或攻击
+	if (bHostile)
+	{
+		ShowGroundCommandFeedback(Hit.Location, true, Hit.ImpactNormal, true);
+		if (Target.IsSet())
+		{
+			// The command subsystem owns chase tasks, queueing, network routing and target visualization.
+			Selection->IssueCommandWithEntityTarget(Attack, Target);
+		}
+		if (AActor* TargetActor = Hit.GetActor())
+		{
+			const TArray<AActor*> Actors = Selection->GetSelectedActors();
+			for (AActor* Actor : Actors)
+			{
+				if (IsValid(Actor) && Actor->Implements<URTSCommandInterface>())
+				{
+					IRTSCommandInterface::Execute_ExecuteCommandWithTarget(Actor, Attack, TargetActor);
+				}
+			}
+		}
+	}
+	else
+	{
+		const FGameplayTag GroundTag = RTSInputState::IsCtrlDown(PlayerController) ? Attack : Move;
+		Selection->IssueCommandWithLocation(GroundTag, Hit.Location, bQueue);
+	}
+	CancelTargeting();
+}
+
+bool URTSSelector::CanUseSelectionInput() const
+{
+	if (!PlayerController || IsCameraLockedToEntity())
+	{
+		return false;
+	}
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	const URTSInputRouter* Router = PlayerController->FindComponentByClass<URTSInputRouter>();
+	if (Router && Router->UsesExternalInputSetup())
+	{
+		return UMassBattleGlobalVarFunctionLibrary::GetCanSelect(this);
+	}
+#endif
+	return true;
+}
+
+void URTSSelector::CancelSelectionGesture()
+{
+	if (bIsSelecting && IsValid(HUD))
+	{
+		HUD->CancelSelection();
+	}
+	bIsSelecting = false;
+	bSkipCurrentSelectionClick = false;
+	RightPressPos.Reset();
+	LastLeftClickTime = -1.0;
+	ClearSelectableHoverPreview(false);
+}
+
+void URTSSelector::SkipCurrentSelectionClick()
+{
+	CancelSelectionGesture();
+	bSkipCurrentSelectionClick = true;
 }
 
 void URTSSelector::OnSelectionStart(const FInputActionValue& Value)
 {
+	(void)Value;
+	if (!CanUseSelectionInput() || RTSInputState::IsMouseOverUI(PlayerController))
+	{
+		SkipCurrentSelectionClick();
+		return;
+	}
 	bIsSelecting = false;
+	bSkipCurrentSelectionClick = false;
 	ClearSelectableHoverPreview(false);
-
 	if (bIsTargeting)
 	{
-		bSkipCurrentSelectionClick = true;
+		SkipCurrentSelectionClick();
 		CommitPendingTargetingAtCursor();
 		return;
 	}
 
-	bSkipCurrentSelectionClick = false;
-	if (!PlayerController)
+	FVector2D MousePosition;
+	if (!PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y))
 	{
 		return;
 	}
-
-	FVector2D MousePosition = FVector2D::ZeroVector;
-	if (!PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y))
+	HUD = Cast<ARTSHUD>(PlayerController->GetHUD());
+	if (IsValid(HUD) && HUD->TryHandleSelectionPress(MousePosition))
 	{
+		SkipCurrentSelectionClick();
+		return;
+	}
+	if (TryHandleDoubleClickSelection(MousePosition))
+	{
+		SkipCurrentSelectionClick();
 		return;
 	}
 
 	SelectionStart = MousePosition;
 	SelectionEnd = MousePosition;
 	bIsSelecting = true;
-	HUD = Cast<ARTSHUD>(PlayerController->GetHUD());
 	if (IsValid(HUD))
 	{
 		HUD->BeginSelection(MousePosition);
 	}
+}
+
+bool URTSSelector::TryHandleDoubleClickSelection(const FVector2D& MousePosition)
+{
+	const double Now = GetWorld() ? GetWorld()->GetRealTimeSeconds() : 0.0;
+	const URTSInputPanelSettings* Settings = GetDefault<URTSInputPanelSettings>();
+	const double DoubleClickTime = Settings ? FMath::Max(0.1, Settings->GetPlayerSettingNumber(
+		TEXT("GetControlGroupDoubleTapTimeIndex"), Settings->ControlGroupDoubleTapTime)) : 0.3;
+	const bool bDoubleClick = LastLeftClickTime >= 0.0 && Now - LastLeftClickTime <= DoubleClickTime
+		&& FVector2D::Distance(MousePosition, LastLeftClickScreenPosition) <= 8.0;
+	LastLeftClickTime = Now;
+	LastLeftClickScreenPosition = MousePosition;
+	if (!bDoubleClick)
+	{
+		return false;
+	}
+
+	ULocalPlayer* Player = PlayerController->GetLocalPlayer();
+	URTSSelectionSubsystem* Selection = Player ? Player->GetSubsystem<URTSSelectionSubsystem>() : nullptr;
+	const FString TypeKey = Selection ? Selection->GetSelectedUnitsTypeKey() : FString();
+	if (TypeKey.IsEmpty())
+	{
+		return false;
+	}
+	Selection->SelectAllUnitsOfTypeKey(TypeKey);
+	return true;
 }
 
 bool URTSSelector::IssuePendingTargetingCommand(const FHitResult& Hit)
@@ -2236,13 +2212,20 @@ void URTSSelector::OnUpdateSelection(const FInputActionValue& Value)
 
 void URTSSelector::OnSelectionEnd(const FInputActionValue& Value)
 {
+	(void)Value;
 	if (bSkipCurrentSelectionClick)
 	{
+		bSkipCurrentSelectionClick = false;
 		bIsSelecting = false;
 		return;
 	}
-	if (!bIsSelecting || !PlayerController)
+	if (!bIsSelecting)
 	{
+		return;
+	}
+	if (!CanUseSelectionInput())
+	{
+		CancelSelectionGesture();
 		return;
 	}
 
@@ -2251,6 +2234,10 @@ void URTSSelector::OnSelectionEnd(const FInputActionValue& Value)
 	if (PlayerController->GetMousePosition(MousePosition.X, MousePosition.Y))
 	{
 		SelectionEnd = MousePosition;
+	}
+	if (FVector2D::Distance(SelectionStart, SelectionEnd) > 8.0)
+	{
+		LastLeftClickTime = -1.0;
 	}
 
 	if (IsValid(HUD))
@@ -2782,7 +2769,7 @@ void URTSSelector::CancelHashGridSelection()
 	ActiveHashGridFootprintCells = FVector2D::ZeroVector;
 	ActiveHashGridCellSize = 0.0f;
 
-	if (PlayerController)
+	if (PlayerController && !IsCameraLockedToEntity())
 	{
 		PlayerController->CurrentMouseCursor = EMouseCursor::Default;
 	}
@@ -3561,9 +3548,7 @@ void URTSSelector::CommitHashGridSelection()
 		}
 		return;
 	}
-	const bool bKeepPlacing = PlayerController
-		&& (PlayerController->IsInputKeyDown(EKeys::LeftShift)
-			|| PlayerController->IsInputKeyDown(EKeys::RightShift));
+	const bool bKeepPlacing = RTSInputState::IsShiftDown(PlayerController);
 
 	OnHashGridSelectionCommitted.Broadcast(Result);
 
@@ -3594,7 +3579,7 @@ void URTSSelector::CommitHashGridSelection()
 	PendingTargetType = ERTSCommandTargetType::Location;
 	ActiveHashGridFootprintCells = FVector2D::ZeroVector;
 	ActiveHashGridCellSize = 0.0f;
-	if (PlayerController)
+	if (PlayerController && !IsCameraLockedToEntity())
 	{
 		PlayerController->CurrentMouseCursor = EMouseCursor::Default;
 	}
@@ -3698,7 +3683,7 @@ bool URTSSelector::BeginCommandTargeting(URTSCommandButton* Command  )
 	        bIsTargeting = true;
 	        PendingCommandTag = Command->CommandTag;
 	        PendingTargetType = Command->TargetType ;
-	        if (PlayerController)
+	        if (PlayerController && !IsCameraLockedToEntity())
 	        {
 	            PlayerController->CurrentMouseCursor = EMouseCursor::Crosshairs;
 	            FVector2D CurrentMouse = FVector2D::ZeroVector;
@@ -3731,7 +3716,7 @@ void URTSSelector::BeginHashGridSelectionForContext(FGameplayTag CommandTag, FVe
 	);
 	ActiveHashGridCellSize = FMath::Max(1.0f, CellSize);
 
-	if (PlayerController)
+	if (PlayerController && !IsCameraLockedToEntity())
 	{
 		PlayerController->CurrentMouseCursor = EMouseCursor::Crosshairs;
 	}

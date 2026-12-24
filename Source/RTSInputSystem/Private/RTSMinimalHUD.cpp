@@ -2,7 +2,7 @@
 
 #include "RTSMinimalHUD.h"
 
-#include "RTSSelector.h"
+#include "RTSMinimalPlayerController.h"
 #include "UI/RTSActiveGroupWidget.h"
 #include "UI/RTSCommanderGridWidget.h"
 #include "UI/RTSMinimapJumpWidget.h"
@@ -302,6 +302,11 @@ void URTSMinimalHUDWidget::NativeTick(const FGeometry& MyGeometry, float InDelta
 	}
 }
 
+ARTSMinimalHUD::ARTSMinimalHUD()
+{
+	MinimalHUDWidgetClass = URTSMinimalHUDWidget::StaticClass();
+}
+
 void ARTSMinimalHUD::BeginPlay()
 {
 	Super::BeginPlay();
@@ -314,23 +319,15 @@ void ARTSMinimalHUD::BeginPlay()
 
 	if (!MinimalHUDWidgetClass)
 	{
-		MinimalHUDWidgetClass = URTSMinimalHUDWidget::StaticClass();
+		return;
 	}
 
-	MinimalHUDWidget = CreateWidget<URTSMinimalHUDWidget>(
+	MinimalHUDWidget = CreateWidget<UUserWidget>(
 		PlayerController, MinimalHUDWidgetClass);
 	if (MinimalHUDWidget)
 	{
 		MinimalHUDWidget->AddToViewport(0);
 	}
-}
-
-ARTSMinimalPlayerController::ARTSMinimalPlayerController()
-{
-	bShowMouseCursor = true;
-	bEnableClickEvents = true;
-	bEnableMouseOverEvents = true;
-	RTSSelector = CreateDefaultSubobject<URTSSelector>(TEXT("RTSSelector"));
 }
 
 ARTSMinimalGameMode::ARTSMinimalGameMode()

@@ -1,14 +1,7 @@
 /**
  * @file RTSMoveNavigationProvider.cpp
  * @brief 按世界选择移动导航批次的生成方。
- * @details BuildBatches 先清空输出并解析世界，再将同一批实体和目标交给该世界的导航提供方。无提供方时生成一个 Individual 批次。
- * @code{.unparsed}
- * 世界上下文 + 实体集合 + 目标
- *                ↓
- *           查找世界导航提供方
- *                ├─ 已登记 → 项目生成批次
- *                └─ 无登记 → 一个 Individual 批次
- * @endcode
+ * @details BuildBatches 先清空输出并解析世界，再将同一批实体和目标交给该世界的导航提供方。无提供方时生成一个默认移动批次。
  */
 #include "RTSMoveNavigationProvider.h"
 
@@ -64,6 +57,14 @@ void FRTSMoveNavigationProviderRegistry::Unregister(
 	}
 }
 
+bool FRTSMoveNavigationProviderRegistry::HasProvider(UObject* WorldContext)
+{
+	check(IsInGameThread());
+	UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(
+		WorldContext, EGetWorldErrorMode::ReturnNull) : nullptr;
+	return World && Providers.Contains(World);
+}
+
 bool FRTSMoveNavigationProviderRegistry::BuildBatches(
 	UObject* WorldContext,
 	const TArray<FEntityHandle>& Entities,
@@ -97,7 +98,12 @@ bool FRTSMoveNavigationProviderRegistry::BuildBatches(
 	FRTSMoveNavigationBatch& Batch = OutBatches.AddDefaulted_GetRef();
 	Batch.Entities = Entities;
 	Batch.Goal = RequestedGoal;
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	// Native MassBattle tasks select A* or direct movement per entity.
+	Batch.Navigation.Mode = ENavMode::Individual;
+#else
 	Batch.Navigation.Mode = ENavMode::Direct;
+#endif
 	return true;
 }
 

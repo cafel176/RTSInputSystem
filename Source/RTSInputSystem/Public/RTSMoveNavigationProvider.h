@@ -91,6 +91,7 @@ public:
 	static void Unregister(
 		UWorld* World,
 		IRTSMoveNavigationProvider* Provider);
+	static bool HasProvider(UObject* WorldContext);
 	static bool BuildBatches(
 		UObject* WorldContext,
 		const TArray<FEntityHandle>& Entities,

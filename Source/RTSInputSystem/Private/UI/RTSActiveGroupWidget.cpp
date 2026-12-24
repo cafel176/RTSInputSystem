@@ -26,7 +26,7 @@
 #include "GameFramework/PlayerController.h"
 #include "NiagaraComponent.h"
 #include "NiagaraDataInterfaceArrayFunctionLibrary.h"
-#include "Rendering/MassBattleAgentRenderer.h"
+#include "RTSBattleRenderers.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
@@ -61,12 +61,13 @@ namespace
 		const FTransform& Transform, FVector& ViewDirection)
 	{
 		const FBox MeshBounds = Renderer->AgentMesh->GetBoundingBox();
+#if RTS_HAS_RENDERING_HEADERS
 		UMassBattleATTDataAsset* AnimationData = Renderer->BoneAnimDataAsset.Get();
 		const FMassBattleBoneStream* ExtraStream = Renderer->ExtraBoneStreams.FindByPredicate(
 			[](const FMassBattleBoneStream& Stream) { return Stream.DataAsset || Stream.Skeleton; });
 		if (!AnimationData && ExtraStream) AnimationData = ExtraStream->DataAsset.Get();
 		// 头像渲染热路径禁止同步加载；骨骼网格应在 PreparePortraitPreviewComponent / 地图加载阶段预加载。
-	USkeletalMesh* SkeletalMesh = AnimationData ? AnimationData->SkeletalMesh.Get() : nullptr;
+		USkeletalMesh* SkeletalMesh = AnimationData ? AnimationData->SkeletalMesh.Get() : nullptr;
 		const FReferenceSkeleton* ReferenceSkeleton = SkeletalMesh ? &SkeletalMesh->GetRefSkeleton()
 			: (ExtraStream && ExtraStream->Skeleton ? &ExtraStream->Skeleton->GetReferenceSkeleton() : nullptr);
 		if (ReferenceSkeleton)
@@ -89,6 +90,7 @@ namespace
 				return FBox(Center - Extent, Center + Extent);
 			}
 		}
+#endif
 
 		// Look along the longer horizontal axis so non-character models fill the portrait.
 		const FVector ScaledExtent = MeshBounds.GetExtent() * Transform.GetScale3D().GetAbs();
@@ -451,11 +453,13 @@ void URTSActiveGroupWidget::PreparePortraitPreviewComponent(
 	{
 		return;
 	}
+#if RTS_HAS_RENDERING_HEADERS
 	if (Renderer->BoneAnimDataAsset && !Renderer->BoneAnimDataAsset->SkeletalMesh.IsNull()
 		&& !Renderer->BoneAnimDataAsset->SkeletalMesh.IsValid())
 	{
 		Renderer->BoneAnimDataAsset->SkeletalMesh.LoadSynchronous();
 	}
+#endif
 	UNiagaraComponent* Preview = NewObject<UNiagaraComponent>(
 		PortraitPreviewActor, NAME_None, RF_Transient);
 	Preview->SetupAttachment(PortraitPreviewActor->GetRootComponent());
@@ -692,16 +696,17 @@ bool URTSActiveGroupWidget::UpdatePortraitPreview()
 	}
 	if (Batch->bUseMeshIndexArray)
 	{
-		// 选中实体 → 渲染批次实例 → 独立头像预览 → 拍摄
-		// 对只有 LOD0 的网格保留头像所用的 LOD 上限。
-		const int32 RequestedLOD = Batch->CurrentLODArray.IsValidIndex(SourceIndex)
+		int32 RequestedLOD = Batch->CurrentLODArray.IsValidIndex(SourceIndex)
 			? Batch->CurrentLODArray[SourceIndex]
 			: 0;
+#if RTS_HAS_RENDERING_HEADERS
+		// Rendering uses mesh LODs. The Renderers backend passes its batch index directly to Niagara.
+		RequestedLOD = FMath::Clamp(RequestedLOD, 0, FMath::Max(Renderer->AgentMesh->GetNumLODs() - 1, 0));
+#endif
 		UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayInt32(
 			PortraitPreviewComponent,
 			FName("MeshIndex_Array"),
-			TArray<int32>{FMath::Clamp(
-				RequestedLOD, 0, FMath::Max(Renderer->AgentMesh->GetNumLODs() - 1, 0))});
+			TArray<int32>{RequestedLOD});
 	}
 	if (Batch->bUseStyleArray)
 	{

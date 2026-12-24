@@ -7,6 +7,7 @@
 #include "UObject/StrongObjectPtr.h"
 
 class SWidget;
+class APlayerController;
 class UGameViewportClient;
 class UTexture2D;
 
@@ -22,7 +23,7 @@ public:
 	FRTSStrategyCursorSet() = default;
 	~FRTSStrategyCursorSet();
 
-	void Install(UGameViewportClient& ViewportClient, float WidgetSizePx);
+	void Install(UGameViewportClient& ViewportClient, float WidgetSizePx, APlayerController* PlayerController);
 	void Uninstall(UGameViewportClient* ViewportClient);
 	/** 切换 EMouseCursor::Custom 对应的 8 方向滚屏箭头（X,Y 取值 -1/0/1）。 */
 	bool SetEdgeScrollDirection(const FIntPoint& ScreenDir);

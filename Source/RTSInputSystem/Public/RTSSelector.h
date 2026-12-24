@@ -14,7 +14,7 @@
 #include "RTSSelector.generated.h"
 
 class AActor;
-class FRTSSelectorInputProcessor;
+class FRTSStandaloneInputProcessor;
 class IInputProcessor;
 class ULocalPlayer;
 class UMassBattleAgentConfigDataAsset;
@@ -74,6 +74,15 @@ public:
 
 	/** Re-evaluates hover or placement state after the camera moves beneath a stationary pointer. */
 	void RefreshPointerWorldState(const FVector2D& ScreenPosition);
+
+	/** 输入路由传入正常操作模式的指针、鼠标右键和编组事件。 */
+	void HandlePointerMoved();
+	void HandleMouseRightPressed();
+	void HandleMouseRightReleased();
+	void HandleControlGroupHotkey(int32 GroupIndex);
+
+	/** 模式切换时结束当前手势，不提交选区或命令。 */
+	void CancelSelectionGesture();
 
 	// BlueprintAssignable allows binding in Blueprints
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnActorsSelected, const TArray<AActor*>&, SelectedActors);
@@ -157,9 +166,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "RTSCamera - Selection")
 	bool CommitPendingTargetingAtWorldLocation(FVector WorldLocation);
 
-	// Input Action handler for Right Click
-	UFUNCTION(BlueprintCallable, Category = "RTSCamera - Selection")
+	// Keep the existing Blueprint input pin and allow a routed click without an action value.
+	UFUNCTION(BlueprintCallable, Category = "RTSCamera - Selection", meta = (AutoCreateRefTerm = "Value"))
 	void OnIssueCommand(const FInputActionValue& Value);
+	void OnIssueCommand() { OnIssueCommand(FInputActionValue()); }
 
 	// Function to clear selected actors, can be overridden in Blueprints
 	UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "RTSCamera - Selection")
@@ -182,6 +192,10 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "RTSCamera - Selection")
 	void OnSelectionEnd(const FInputActionValue& Value);
+
+	/** HUD 已消费按下事件，忽略同一次点击的更新与释放。 */
+	UFUNCTION(BlueprintCallable, Category = "RTSCamera - Selection")
+	void SkipCurrentSelectionClick();
 
 	UPROPERTY(BlueprintReadOnly, Category = "RTSCamera - Selection")
 	TArray<URTSSelectable*> SelectedActors;
@@ -253,7 +267,7 @@ protected:
 	virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent);
 
 private:
-	friend class FRTSSelectorInputProcessor;
+	friend class FRTSStandaloneInputProcessor;
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FWinyunqSelectionTabInputTest;
 #endif
@@ -279,6 +293,12 @@ private:
 
 	FVector2D SelectionStart;
 	FVector2D SelectionEnd;
+	TOptional<FVector2D> RightPressPos;
+	double LastLeftClickTime = -1.0;
+	FVector2D LastLeftClickScreenPosition = FVector2D::ZeroVector;
+	bool TryHandleDoubleClickSelection(const FVector2D& MousePosition);
+	bool CanUseSelectionInput() const;
+	bool IsCameraLockedToEntity() const;
 
 	bool bIsSelecting;
 	bool bSkipCurrentSelectionClick = false;
@@ -346,7 +366,6 @@ private:
 	void BindInputMappingContext();
 	void RegisterSelectionInputProcessor();
 	void UnregisterSelectionInputProcessor();
-	void HandlePointerMoved();
 	void UpdateSelectionAtScreenPosition(const FVector2D& ScreenPosition);
 	void InstallStrategyMouseCursors();
 	void RestoreStrategyMouseCursors();
@@ -356,7 +375,6 @@ private:
 	void EnsureSelectionFxRenderer();
 	void RegisterControlGroupHotkeys();
 	void UnregisterControlGroupHotkeys();
-	void HandleControlGroupHotkey(int32 GroupIndex);
 	void TryBindTopSelectButtons();
 	void UnbindTopSelectButtons();
 	void BindTopSelectButton(FName WidgetName, FName HandlerName);

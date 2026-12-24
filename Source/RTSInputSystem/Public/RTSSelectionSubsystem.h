@@ -96,8 +96,13 @@ class RTSINPUTSYSTEM_API URTSSelectionSubsystem : public ULocalPlayerSubsystem
 {
 	GENERATED_BODY()
 
+private:
+	static TWeakObjectPtr<URTSSelectionSubsystem> Instance;
+
 public:
-	
+	/** 单本地玩家界面的快捷入口。分屏调用方应从自己的 LocalPlayer 取得子系统。 */
+	static URTSSelectionSubsystem* GetInstance() { return Instance.Get(); }
+
 	FOnRTSCommandProgressChanged OnCommandProgressChanged;
 	FOnRTSUnitHealthChanged OnUnitHealthChanged;
 
@@ -256,6 +261,14 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "RTS Selection")
 	void SelectGroup(const FString& GroupKey);
+
+	/** 返回当前选中（优先 Mass 实体）首个单位的 TypeKey；没有选中时返回空串。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Selection|Quick Selection")
+	FString GetSelectedUnitsTypeKey() const;
+
+	/** 选中全世界所有 TypeKey 匹配的可控单位（含 Mass 实体与 Actor 单位）。 */
+	UFUNCTION(BlueprintCallable, Category = "RTS Selection|Quick Selection")
+	int32 SelectAllUnitsOfTypeKey(const FString& TypeKey, ERTSSelectionModifier Modifier = ERTSSelectionModifier::Replace);
 
 	/**
 	 * Native extension point used by optional plugins to provide command grids for pure Mass selections.

@@ -3,6 +3,7 @@
 #define RTS_CAMERA_CPP
 #include "RTSCamera.h"
 #include "RTSSelector.h"
+#include "RTSInputRouter.h"
 
 // 定义 RTSCamera 专用日志分类
 DEFINE_LOG_CATEGORY_STATIC(LogRTSCamera, Log, All);
@@ -248,7 +249,13 @@ void URTSCamera::BeginPlay()
 		// 严禁在 C++ 构造函数中调用 MappingContext->UnmapKey() 篡改共享输入资产；
 		// 按键冲突由 EnhancedInput 的 IMC 优先级与 ConsumeInput 控制。
 		this->registerInputMappingContext();
-		this->bindActionCallbacks();
+		// Controllers with an external camera handle their own input. Keep native camera controls
+		// for the standalone selector and the minimal controller.
+		const URTSInputRouter* Router = this->realTimeStrategyPlayerController->FindComponentByClass<URTSInputRouter>();
+		if (!Router || !Router->UsesExternalInputSetup())
+		{
+			this->bindActionCallbacks();
+		}
 		FViewport::ViewportResizedEvent.AddUObject(this, &URTSCamera::handleViewportResized);
 	}
 }

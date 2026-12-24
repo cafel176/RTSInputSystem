@@ -4,7 +4,10 @@
 #include "RTSInputPanelSettings.h"
 #include "FuncLibs/MassBattleFuncLib.h"
 #include "RTSSelector.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Engine/Canvas.h"
+#include "Engine/LocalPlayer.h"
+#include "Engine/World.h"
 #include "Interfaces/RTSCommandInterface.h"
 #include "Data/RTSCommandGridAsset.h"
 #include "Engine/Texture2D.h"
@@ -12,15 +15,18 @@
 #include "GameFramework/PlayerController.h"
 #include "Fragments/Select.h"
 #include "Fragments/Team.h"
+#include "MassBattleStructs.h"
 #include "MassEntityManager.h"
 #include "MassEntitySubsystem.h"
+#include "RTSInputState.h"
 
 bool ARTSHUD::ResolveSingleSelectableAtScreenPosition(
 	APlayerController* PlayerController,
 	const FVector2D& ScreenPosition,
 	AActor*& OutActor,
 	FEntityHandle& OutEntity,
-	FVector& OutWorldLocation)
+	FVector& OutWorldLocation,
+	bool bIncludeEnemies)
 {
 	OutActor = nullptr;
 	OutEntity.Reset();
@@ -79,9 +85,14 @@ bool ARTSHUD::ResolveSingleSelectableAtScreenPosition(
 			}
 
 			if (!Candidate
-				|| !Candidate->FindComponentByClass<URTSSelectable>()
-				|| (SelectionSubsystem
-					&& !SelectionSubsystem->IsActorControllable(Candidate)))
+				|| !Candidate->FindComponentByClass<URTSSelectable>())
+			{
+				continue;
+			}
+			// 默认仅接受可控（己方）候选；bIncludeEnemies 时（悬停）也允许敌方 Actor。
+			if (!bIncludeEnemies
+				&& SelectionSubsystem
+				&& !SelectionSubsystem->IsActorControllable(Candidate))
 			{
 				continue;
 			}
@@ -168,7 +179,8 @@ bool ARTSHUD::ResolveSingleSelectableAtScreenPosition(
 		if (bHitMass && !Results.IsEmpty())
 		{
 			const FTraceResult& Result = Results[0];
-			if (!SelectionSubsystem
+			if (bIncludeEnemies
+				|| !SelectionSubsystem
 				|| SelectionSubsystem->IsEntityControllable(Result.Entity))
 			{
 				MassCandidate = Result.Entity;
@@ -200,114 +212,25 @@ ERTSPointerHoverRelation ARTSHUD::ResolvePointerHoverTarget(
 	FEntityHandle& OutEntity,
 	FVector& OutWorldLocation)
 {
-	OutActor = nullptr;
-	OutEntity.Reset();
-	OutWorldLocation = FVector::ZeroVector;
-	if (!PlayerController || !PlayerController->PlayerCameraManager)
+	if (!ResolveSingleSelectableAtScreenPosition(
+		PlayerController, ScreenPosition, OutActor, OutEntity, OutWorldLocation, /*bIncludeEnemies=*/true))
 	{
 		return ERTSPointerHoverRelation::None;
 	}
 
-	UWorld* World = PlayerController->GetWorld();
-	if (!World)
-	{
-		return ERTSPointerHoverRelation::None;
-	}
-
-	URTSSelectionSubsystem* SelectionSubsystem = nullptr;
-	if (const ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer())
-	{
-		SelectionSubsystem = LocalPlayer->GetSubsystem<URTSSelectionSubsystem>();
-	}
+	const ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer();
+	const URTSSelectionSubsystem* SelectionSubsystem = LocalPlayer
+		? LocalPlayer->GetSubsystem<URTSSelectionSubsystem>() : nullptr;
 	const int32 PlayerTeam = SelectionSubsystem ? SelectionSubsystem->GetPlayerTeamIndex() : INDEX_NONE;
 
-	const FVector CameraLocation = PlayerController->PlayerCameraManager->GetCameraLocation();
-	float ActorDistanceSq = TNumericLimits<float>::Max();
-	FVector RayOrigin = FVector::ZeroVector;
-	FVector RayDirection = FVector::ForwardVector;
-	if (PlayerController->DeprojectScreenPositionToWorld(ScreenPosition.X, ScreenPosition.Y, RayOrigin, RayDirection))
+	if (OutEntity.IsSet())
 	{
-		const FVector RayEnd = RayOrigin + RayDirection * 1000000.0f;
-		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(RTSPointerHoverActor), true);
-		TArray<FHitResult> ActorHits;
-		World->LineTraceMultiByChannel(ActorHits, RayOrigin, RayEnd, ECC_Visibility, QueryParams);
-		for (const FHitResult& Hit : ActorHits)
+		// Use the same controllability rules as selection, including the observer team.
+		if (SelectionSubsystem && SelectionSubsystem->IsEntityControllable(OutEntity))
 		{
-			AActor* Candidate = Hit.GetActor();
-			for (int32 ParentDepth = 0; Candidate && ParentDepth < 4; ++ParentDepth)
-			{
-				if (Candidate->FindComponentByClass<URTSSelectable>())
-				{
-					break;
-				}
-				Candidate = Candidate->GetAttachParentActor();
-			}
-			if (!Candidate || !Candidate->FindComponentByClass<URTSSelectable>())
-			{
-				continue;
-			}
-			const float CandidateDistanceSq = FVector::DistSquared(CameraLocation, Hit.ImpactPoint);
-			if (CandidateDistanceSq < ActorDistanceSq)
-			{
-				OutActor = Candidate;
-				OutWorldLocation = Hit.ImpactPoint;
-				ActorDistanceSq = CandidateDistanceSq;
-			}
+			return ERTSPointerHoverRelation::Friendly;
 		}
-	}
-
-	FEntityHandle MassCandidate;
-	FVector MassLocation = FVector::ZeroVector;
-	float MassDistanceSq = TNumericLimits<float>::Max();
-	const URTSInputPanelSettings* Settings = GetDefault<URTSInputPanelSettings>();
-	const float HalfSize = FMath::Clamp(Settings ? Settings->SelectionClickHalfSizePixels : 3.0f, 1.0f, 12.0f);
-	const FVector2D ScreenPoints[4] =
-	{
-		ScreenPosition + FVector2D(-HalfSize, -HalfSize),
-		ScreenPosition + FVector2D(-HalfSize, HalfSize),
-		ScreenPosition + FVector2D(HalfSize, HalfSize),
-		ScreenPosition + FVector2D(HalfSize, -HalfSize)
-	};
-	FViewTracePoints TracePoints;
-	TracePoints.ViewPoint = CameraLocation;
-	for (const FVector2D& Point : ScreenPoints)
-	{
-		FVector WorldPosition = FVector::ZeroVector;
-		FVector WorldDirection = FVector::ForwardVector;
-		if (PlayerController->DeprojectScreenPositionToWorld(Point.X, Point.Y, WorldPosition, WorldDirection))
-		{
-			TracePoints.SelectionPoints.Add(WorldPosition + WorldDirection * 100000.0f);
-		}
-	}
-	if (TracePoints.SelectionPoints.Num() == 4)
-	{
-		bool bHitMass = false;
-		TArray<FTraceResult> Results;
-#if WITH_EDITOR
-		FTraceDrawDebugConfig DebugConfig;
-		DebugConfig.bDrawDebugShape = false;
-		DebugConfig.Duration = 0.0f;
-		UMassBattleFuncLib::ViewTraceForAgents(
-			PlayerController, bHitMass, Results, 1, TracePoints, false, FVector::ZeroVector,
-			1.0f, ESortMode::NearToFar, CameraLocation, FEntityArray(), FMassBattleQuery(), DebugConfig);
-#else
-		UMassBattleFuncLib::ViewTraceForAgents(
-			PlayerController, bHitMass, Results, 1, TracePoints, false, FVector::ZeroVector,
-			1.0f, ESortMode::NearToFar, CameraLocation);
-#endif
-		if (bHitMass && !Results.IsEmpty())
-		{
-			MassCandidate = Results[0].Entity;
-			MassLocation = Results[0].EntityLocation;
-			MassDistanceSq = FVector::DistSquared(CameraLocation, MassLocation);
-		}
-	}
-
-	if (MassCandidate.IsSet() && MassDistanceSq < ActorDistanceSq)
-	{
-		OutActor = nullptr;
-		OutEntity = MassCandidate;
-		OutWorldLocation = MassLocation;
+		UWorld* World = PlayerController->GetWorld();
 		UMassEntitySubsystem* MassSubsystem = World->GetSubsystem<UMassEntitySubsystem>();
 		if (!MassSubsystem)
 		{
@@ -327,10 +250,6 @@ ERTSPointerHoverRelation ARTSHUD::ResolvePointerHoverTarget(
 		if (const FTeam* Team = EntityManager.GetFragmentDataPtr<FTeam>(NativeHandle);
 			Team && PlayerTeam != INDEX_NONE)
 		{
-			if (Team->index == PlayerTeam)
-			{
-				return ERTSPointerHoverRelation::Friendly;
-			}
 			if (Team->index == 0 || Team->index == INDEX_NONE)
 			{
 				return ERTSPointerHoverRelation::Neutral;
@@ -342,19 +261,19 @@ ERTSPointerHoverRelation ARTSHUD::ResolvePointerHoverTarget(
 
 	if (OutActor)
 	{
-		OutEntity.Reset();
-		if (const URTSSelectable* Selectable = OutActor->FindComponentByClass<URTSSelectable>())
+		if (SelectionSubsystem && SelectionSubsystem->IsActorControllable(OutActor))
 		{
-			if (PlayerTeam != INDEX_NONE)
+			return ERTSPointerHoverRelation::Friendly;
+		}
+		if (const URTSSelectable* Selectable = OutActor->FindComponentByClass<URTSSelectable>();
+			Selectable && PlayerTeam != INDEX_NONE)
+		{
+			if (Selectable->TeamIndex == PlayerTeam)
 			{
-				if (Selectable->TeamIndex == PlayerTeam)
-				{
-					return ERTSPointerHoverRelation::Friendly;
-				}
-				if (Selectable->TeamIndex == 0)
-				{
-					return ERTSPointerHoverRelation::Neutral;
-				}
+				return ERTSPointerHoverRelation::Unselectable;
+			}
+			if (Selectable->TeamIndex != 0 && Selectable->TeamIndex != INDEX_NONE)
+			{
 				return ERTSPointerHoverRelation::Enemy;
 			}
 		}
@@ -404,7 +323,7 @@ void ARTSHUD::UpdateSelection(const FVector2D& EndPoint)
 // Ends the selection process and triggers the selection logic.
 void ARTSHUD::EndSelection()
 {
-	bIsDrawingSelectionBox = false;
+	CancelSelection();
 	PerformSelection();
 }
 
@@ -438,8 +357,6 @@ void ARTSHUD::DrawSelectionBox_Implementation(const FVector2D& StartPoint, const
 	}
 }
 
-#include "RTSSelectionSubsystem.h"
-
 // Default implementation of PerformSelection. Selects actors within the selection box.
 void ARTSHUD::PerformSelection_Implementation()
 {
@@ -453,9 +370,6 @@ void ARTSHUD::PerformSelection_Implementation()
 		SelectionEnd,
 		MinSelectionSizeSq);
 }
-
-#include "FuncLibs/MassBattleFuncLib.h"
-#include "MassBattleStructs.h"
 
 void ARTSHUD::PerformMassSelection(TArray<FEntityHandle>& OutEntities)
 {
@@ -661,8 +575,7 @@ void ARTSHUD::PerformScreenSelection(
 	ERTSSelectionModifier Modifier = ERTSSelectionModifier::Replace;
 	const float DragDistanceSq = FVector2D::DistSquared(StartPoint, EndPoint);
 	const bool bIsClick = DragDistanceSq <= ClickThresholdSq;
-	if (PlayerController->IsInputKeyDown(EKeys::LeftShift)
-		|| PlayerController->IsInputKeyDown(EKeys::RightShift))
+	if (RTSInputState::IsShiftDown(PlayerController))
 	{
 		Modifier = ERTSSelectionModifier::Add;
 	}

@@ -289,7 +289,7 @@ TSharedRef<SWidget> URTSUnitPanelWidget::RebuildWidget()
 		UOverlay* Equipment = CastChecked<UOverlay>(Add(UOverlay::StaticClass(), TEXT("UnitEquipmentRoutes"), Middle));
 		UHorizontalBox* Combat = Row(TEXT("WeaponArmorPanel"), Equipment);
 		WeaponArmorPanel = Combat;
-        for (const FString& Prefix : {FString(TEXT("Weapon")), FString(TEXT("Armor"))})
+		for (const FString& Prefix : {FString(TEXT("Weapon")), FString(TEXT("Armor"))})
 		{
 			UVerticalBox* Card = Column(*(Prefix + TEXT("Card")), Combat);
 			Add(UImage::StaticClass(), *(Prefix + TEXT("Image")), Card);
