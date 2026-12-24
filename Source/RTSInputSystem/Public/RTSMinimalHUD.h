@@ -5,11 +5,9 @@
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
 #include "GameFramework/GameModeBase.h"
-#include "GameFramework/PlayerController.h"
+#include "RTSMinimalPlayerController.h"
 #include "RTSHUD.h"
 #include "RTSMinimalHUD.generated.h"
-
-class URTSSelector;
 
 /**
  * Dependency-free reference HUD assembled entirely from RTSInputSystem native
@@ -54,27 +52,17 @@ class RTSINPUTSYSTEM_API ARTSMinimalHUD : public ARTSHUD
 {
 	GENERATED_BODY()
 
+public:
+	ARTSMinimalHUD();
+
 protected:
 	virtual void BeginPlay() override;
 
 	UPROPERTY(EditDefaultsOnly, Category = "RTS Minimal HUD")
-	TSubclassOf<URTSMinimalHUDWidget> MinimalHUDWidgetClass;
+	TSubclassOf<UUserWidget> MinimalHUDWidgetClass = nullptr;
 
 	UPROPERTY(Transient)
-	TObjectPtr<URTSMinimalHUDWidget> MinimalHUDWidget;
-};
-
-/** Minimal controller that installs the selector and plugin input actions. */
-UCLASS(BlueprintType, Blueprintable, meta = (DisplayName = "RTS Minimal Player Controller"))
-class RTSINPUTSYSTEM_API ARTSMinimalPlayerController : public APlayerController
-{
-	GENERATED_BODY()
-
-public:
-	ARTSMinimalPlayerController();
-
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "RTS Input")
-	TObjectPtr<URTSSelector> RTSSelector;
+	TObjectPtr<UUserWidget> MinimalHUDWidget = nullptr;
 };
 
 /**

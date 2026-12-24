@@ -35,6 +35,9 @@ class RTSINPUTSYSTEM_API ARTSHUD : public AHUD
 public:
 	ARTSHUD();
 
+	/** Let visible HUD markers consume a press before world selection or double-click handling. */
+	virtual bool TryHandleSelectionPress(const FVector2D& ScreenPosition) { return false; }
+
 	/** Execute the RTS selection query without requiring an ARTSHUD instance. */
 	static void PerformScreenSelection(
 		APlayerController* PlayerController,
@@ -44,7 +47,7 @@ public:
 		float ClickThresholdSq = 1.0f);
 
 	/**
-	 * Resolves exactly one controllable selectable under a screen point.
+	 * Resolves one target under a screen point. Only controllable units qualify by default.
 	 * Actor and Mass hits are depth-arbitrated so a click can never return both.
 	 */
 	static bool ResolveSingleSelectableAtScreenPosition(
@@ -52,7 +55,8 @@ public:
 		const FVector2D& ScreenPosition,
 		AActor*& OutActor,
 		struct FEntityHandle& OutEntity,
-		FVector& OutWorldLocation);
+		FVector& OutWorldLocation,
+		bool bIncludeEnemies = false);
 
 	/**
 	 * Resolves the closest Actor or Mass unit under a screen point without filtering out
@@ -64,6 +68,7 @@ public:
 		AActor*& OutActor,
 		struct FEntityHandle& OutEntity,
 		FVector& OutWorldLocation);
+
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Selection Box")
 	FLinearColor SelectionBoxColor;
 
@@ -84,6 +89,9 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Selection Box")
 	void EndSelection();
+
+	/** Hide the marquee without applying a selection when switching input modes. */
+	void CancelSelection() { bIsDrawingSelectionBox = false; }
 
 	UFUNCTION(BlueprintNativeEvent, Category = "Selection Box")
 	void DrawSelectionBox(const FVector2D& StartPoint, const FVector2D& EndPoint);

@@ -104,15 +104,15 @@ public:
 	 * @param Location 目标世界坐标。无位置目标时传空指针。
 	 * @param Target 命令指向的 Mass 实体。无实体目标时传空句柄。
 	 * @param bQueue 位置命令是否交给单位的队列处理。
-	 * @code{.cpp}
-	 * URTSCommandSubsystem::IssueCommandForEntities(WorldContext, MoveCommandTag, Squad, &Destination);
-	 * @endcode
+	 * @note 例如 `URTSCommandSubsystem::IssueCommandForEntities(WorldContext, MoveCommandTag, Squad, &Destination)`。
 	 * @ProductDocument
 	 * @param NavigationScale 移动导航尺度。可以指定战略尺度或使用自动选择。
 	 * @param TasksPrepared 原生移动或追击任务准备好后、激活前执行的可选回调。
 	 * @param bTargetBehaviorsCanInterrupt 传给实体追击任务的行为中断配置。
 	 * @param AcceptanceRadiusOverride 大于零时覆盖移动任务的平面抵达半径。
 	 * @param bNavigationRejected 可选输出。进入函数时置为 false，移动导航分批失败时置为 true。
+	 * @param bAbsolutePos 目标 Z 为实体中心的绝对世界高度。
+	 * @param bLoop 执行后把该位置命令重新追加到队尾，仅用于排队命令。
 	 * @return 已发送联机请求、交付位置队列或成功执行原生命令时为 true。请求被入口拒绝或任务无法准备时为 false。
 	 */
 	static bool IssueCommandForEntities(UObject* WorldContext, FGameplayTag Tag,
@@ -121,7 +121,7 @@ public:
 		ERTSMoveNavigationScale NavigationScale = ERTSMoveNavigationScale::Auto,
 		const FRTSCommandTasksPrepared& TasksPrepared = {},
 		bool bTargetBehaviorsCanInterrupt = false, float AcceptanceRadiusOverride = 0.0f,
-		bool* bNavigationRejected = nullptr);
+		bool* bNavigationRejected = nullptr, bool bAbsolutePos = false, bool bLoop = false);
 
 	/** Returns the common live order for the supplied Mass selection. Mixed orders return an empty tag. */
 	FGameplayTag GetActiveCommandTag(const TArray<FEntityHandle>& Entities) const;
@@ -132,12 +132,15 @@ public:
 		OnNavigationRequested.Broadcast(NewGrid, Context);
 	}
 
-
 	/**
 	 * @brief 向指定 Mass 实体目标发出命令。
 	 * @ProductDocument
 	 */
 	void IssueCommandWithEntityTarget(FGameplayTag Tag, const FEntityHandle& TargetEntity);
+
+	/** 清空当前世界中这些实体的位置队列，包括循环命令。 */
+	static void ClearQueuedLocationCommands_S(UObject* WorldContext, const TArray<FEntityHandle>& Entities);
+
 protected:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
@@ -148,6 +151,8 @@ private:
 		FGameplayTag Tag;
 		FVector Location = FVector::ZeroVector;
 		bool bCanInterrupt = false;
+		bool bAbsolutePos = false;
+		bool bLoop = false;
 		ERTSMoveNavigationScale NavigationScale =
 			ERTSMoveNavigationScale::Auto;
 	};
@@ -157,6 +162,8 @@ private:
 	TSet<FEntityHandle> PendingAdvances;
 	TMap<FEntityHandle, FGameplayTag> ActiveCommandTags;
 	TMap<FEntityHandle, TArray<FQueuedLocationCommand>> QueuedLocationCommands;
+	// Requeue a running loop item only after completion. | 完成后再回填，确保首个循环点不会连续执行两次。
+	TMap<FEntityHandle, FQueuedLocationCommand> ActiveLoopCommands;
 	TSet<FEntityHandle> ActiveQueuedLocationEntities;
 
 	/**
@@ -171,17 +178,20 @@ private:
 	void RecordCommandTag(const TArray<FEntityHandle>& Entities, FGameplayTag Tag);
 	/**
 	 * @brief 将原生单位命令编码为锁步请求。
-	 * @details 把受令单位换成网络 UID，去重排序后写入整数载荷。整数载荷依次含协议版本、排队标志、导航尺度、目标 UID 和受令单位 UID。位置按三个浮点数发送。
+	 * @details 把受令单位换成网络 UID，去重排序后写入整数载荷。整数载荷依次含协议版本、排队及高度标志、导航尺度、目标 UID 和受令单位 UID。位置按三个浮点数发送。
 	 * @param Tag 要发出的命令标签。
 	 * @param Entities 准备提交的受令实体句柄。
 	 * @param Location 目标世界坐标，可为空。
 	 * @param Target 目标实体句柄，缺省时写空目标 UID。
 	 * @param bQueue 本次下发记录中的排队标志。
 	 * @param Scale 写入联机请求的导航尺度。
+	 * @param bAbsolutePos 是否使用绝对目标高度。
+	 * @param bLoop 是否重复此队列项。
 	 * @return 请求送到网络控制器时为 true。网络上下文或受令实体 UID 不满足提交条件时为 false。
 	 */
 	bool SubmitLockstepCommand(FGameplayTag Tag, const TArray<FEntityHandle>& Entities,
-		const FVector* Location, FEntityHandle Target, bool bQueue, ERTSMoveNavigationScale Scale);
+		const FVector* Location, FEntityHandle Target, bool bQueue, ERTSMoveNavigationScale Scale,
+		bool bAbsolutePos, bool bLoop);
 	void ExecuteCommand(
 		FGameplayTag Tag,
 		const TArray<FEntityHandle>& SelectedEntities,
@@ -196,7 +206,8 @@ private:
 		const TArray<FEntityHandle>& SelectedEntities,
 		const FVector& Location,
 		bool bCanInterrupt,
-		ERTSMoveNavigationScale NavigationScale);
+		ERTSMoveNavigationScale NavigationScale,
+		bool bAbsolutePos = false, bool bLoop = false);
 	void ClearQueuedLocationCommands(const TArray<FEntityHandle>& Entities);
 	void AdvanceQueuedLocationCommands(const TArray<FEntityHandle>& Entities);
 
@@ -218,6 +229,7 @@ private:
 	 * @param TasksPrepared 任务准备后、激活前执行的可选回调。
 	 * @param AcceptanceRadiusOverride 大于零时覆盖平面抵达半径。
 	 * @param bNavigationRejected 可选输出。导航分批失败时写入 true。
+	 * @param bAbsolutePos 是否保留目标中心的绝对高度。
 	 * @return 成功创建并启动至少一批移动任务时为 true。
 	 */
 	static bool IssueMoveTo(UObject* WorldContext,
@@ -226,7 +238,7 @@ private:
 		bool bCanInterrupt,
 		ERTSMoveNavigationScale NavigationScale,
 		const FRTSCommandTasksPrepared& TasksPrepared = {}, float AcceptanceRadiusOverride = 0.0f,
-		bool* bNavigationRejected = nullptr);
+		bool* bNavigationRejected = nullptr, bool bAbsolutePos = false);
 	static bool IssueAttackTarget(UObject* WorldContext,
 		const TArray<FEntityHandle>& SelectedEntities, FEntityHandle TargetHandle,
 		const FRTSCommandTasksPrepared& TasksPrepared, bool bTargetBehaviorsCanInterrupt);

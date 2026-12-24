@@ -18,6 +18,27 @@
 
 namespace
 {
+// Some MassBattle versions cache target validity, others validate TraceResult directly.
+template <typename TTracing>
+void SetChaseTarget(TTracing& Tracing, FEntityHandle Target, const FVector& Location)
+{
+	Tracing.WriteTarget(Target, Location);
+	if constexpr (requires { Tracing.bTraceResultValid; })
+	{
+		Tracing.bTraceResultValid = true;
+	}
+}
+
+template <typename TTracing>
+bool HasValidChaseTarget(UMassAPISubsystem& Mass, const TTracing& Tracing)
+{
+	if constexpr (requires { Tracing.bTraceResultValid; })
+	{
+		if (!Tracing.bTraceResultValid) return false;
+	}
+	return Mass.IsValid(Tracing.TraceResult) && !Mass.HasFlag(Tracing.TraceResult, DyingFlag);
+}
+
 const FLocating* GetLiveChaseTarget(UMassAPISubsystem& Mass, FEntityHandle Target)
 {
 	if (!Mass.IsValid(Target) || !Mass.HasTag<FAgentTag>(Target)
@@ -236,8 +257,7 @@ void URTSAgentsChaseAttackTask::Activate()
 		Tracing->LockedTarget = Target;
 		Tracing->bLostTargetRetraceTriggered = false;
 		Tracing->bChaseAttackInterruptible = bCanInterrupt;
-		Tracing->WriteTarget(Target, FVector(TargetLocation->Location));
-		Tracing->bTraceResultValid = true;
+		SetChaseTarget(*Tracing, Target, FVector(TargetLocation->Location));
 
 		FRTSAgentOrder Order;
 		Order.Task = this;
@@ -328,11 +348,10 @@ void URTSAgentOrderState::UpdateMovement(
 		const FVector TargetPosition = TargetLocation->PreLocation;
 		if (Task.bCanInterrupt)
 		{
-			const bool bUseFallback = !Tracing.bTraceResultValid || Mass.HasFlag(Tracing.TraceResult, DyingFlag);
+			const bool bUseFallback = !HasValidChaseTarget(Mass, Tracing);
 			if (bUseFallback)
 			{
-				Tracing.WriteTarget(Task.Target, TargetPosition);
-				Tracing.bTraceResultValid = true;
+				SetChaseTarget(Tracing, Task.Target, TargetPosition);
 			}
 
 			const bool bInterrupted = !bUseFallback && Tracing.TraceResult != Task.Target;

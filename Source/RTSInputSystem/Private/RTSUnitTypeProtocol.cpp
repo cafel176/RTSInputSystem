@@ -5,7 +5,7 @@
  * @file RTSUnitTypeProtocol.cpp
  * @brief 从兵种配置和面板配置解析可用命令。
  * @details ExposesCommandButton 每次检查一个命令标签。已加载的面板资产直接检查按钮，槽位配置按覆盖顺序解析，待检查的子面板通过已访问集合去重。
- * @code{.unparsed}
+ * @verbatim
  * 兵种协议 → 根面板或本地槽位
  *               ↓
  * 已加载面板按钮 或 逆序槽位覆盖
@@ -13,7 +13,7 @@
  * 已登记命令命中 → true
  *               ↓ 未命中
  * 检查子面板与未占用的默认槽 → 结果
- * @endcode
+ * @endverbatim
  */
 #include "RTSInputPanelSettings.h"
 #include "RTSInputSystem.h"
@@ -26,7 +26,7 @@
 #include "Engine/StaticMesh.h"
 #include "Misc/PackageName.h"
 #include "DataAssets/MassBattleAgentConfigDataAsset.h"
-#include "Rendering/MassBattleAgentRenderer.h"
+#include "RTSBattleRenderers.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
@@ -528,6 +528,50 @@ bool FRTSTankAssetIdentityProtocolTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("All active tank slots have exact identity protocols"), TankPaths.Num(), 164);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FRTSMassSimCommandCardTest,
+	"Winyunq.RTSInputSystem.MassSimCommandCard",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRTSMassSimCommandCardTest::RunTest(const FString& Parameters)
+{
+	const URTSInputPanelSettings* Settings = RTSUnitTypeProtocol::GetSettings();
+	if (!TestNotNull(TEXT("RTS input panel settings"), Settings)) return false;
+
+	const FGameplayTag Move = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Move"));
+	const FGameplayTag Attack = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Attack"));
+	TSet<FString> Paths;
+	for (const FRTSMassUnitTypeProtocol& Card : Settings->MassUnitTypeProtocols)
+	{
+		if (!Card.TypeKey.StartsWith(TEXT("Mass.MASSSIM."))) continue;
+		Paths.Add(Card.UnitAssetPath);
+		const UMassBattleAgentConfigDataAsset* Asset =
+			LoadObject<UMassBattleAgentConfigDataAsset>(nullptr, *Card.UnitAssetPath);
+		if (!TestNotNull(*Card.UnitAssetPath, Asset)) continue;
+
+		const int32 Index = Asset->SubType.Index;
+		TestEqual(Card.TypeKey + TEXT(" subtype"), Card.SubTypeIndex, Index);
+		const auto* Resolved = RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(
+			Settings, FName(*Asset->GetPathName()), Index);
+		TestTrue(Card.TypeKey + TEXT(" exact asset match"), Resolved == &Card);
+		const bool bMobile = Card.TypeKey != TEXT("Mass.MASSSIM.P0_CIWS") && Card.TypeKey != TEXT("Mass.MASSSIM.P0_Net");
+		TestEqual(Card.TypeKey + TEXT(" movement"), bool(Asset->Move.bEnable), bMobile);
+		TestEqual(Card.TypeKey + TEXT(" move button"),
+			RTSUnitTypeProtocol::ExposesCommandButton(Settings, Card, Move), bMobile);
+		TestEqual(Card.TypeKey + TEXT(" attack"),
+			RTSUnitTypeProtocol::ExposesCommandButton(Settings, Card, Attack), bool(Asset->Attack.bEnable));
+
+		if (Index >= 31 && Index <= 41)
+		{
+			const auto* Legacy = RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(Settings, NAME_None, Index);
+			TestTrue(Card.TypeKey + TEXT(" legacy structure stays stationary"),
+				Legacy && !RTSUnitTypeProtocol::ExposesCommandButton(Settings, *Legacy, Move));
+		}
+	}
+	TestEqual(TEXT("Equip1217, original UAV and five P0 models"), Paths.Num(), 17);
+	return true;
+}
 #endif
 
 namespace RTSUnitTypeProtocol
@@ -693,11 +737,16 @@ static bool HasInfantryVisuals(const FSoftObjectPath& Path)
 	const auto* Config = Cast<UMassBattleAgentConfigDataAsset>(Path.TryLoad());
 	UClass* Class = Config ? Config->Visualize.RendererClass.LoadSynchronous() : nullptr;
 	const auto* Renderer = Class ? Class->GetDefaultObject<AMassBattleAgentRenderer>() : nullptr;
-	if (!Renderer || !Renderer->AgentMesh || !Renderer->NiagaraSystemAsset
-		|| (Renderer->BoneAnimDataAsset && !Renderer->BoneBaseMaterial))
+	if (!Renderer || !Renderer->AgentMesh || !Renderer->NiagaraSystemAsset)
 	{
 		return false;
 	}
+#if RTS_HAS_RENDERING_HEADERS
+	if (Renderer->BoneAnimDataAsset && !Renderer->BoneBaseMaterial)
+	{
+		return false;
+	}
+#endif
 	const auto& Slots = Renderer->AgentMesh->GetStaticMaterials();
 	return !Slots.IsEmpty() && !Slots.ContainsByPredicate([](const FStaticMaterial& Slot)
 	{

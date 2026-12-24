@@ -2,6 +2,11 @@
 
 #include "RTSInputSystem.h"
 #include "RTSInputPanelSettings.h"
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+#include "RTSRlCommandHandler.h"
+#include "MassBattleSystemSubsystem.h"
+#include "Engine/World.h" // FWorldDelegates：子系统未就绪时兜底注入处理器
+#endif
 #include "GameplayTagsManager.h"
 
 #define LOCTEXT_NAMESPACE "FRTSInputSystemModule"
@@ -10,6 +15,10 @@ DEFINE_LOG_CATEGORY(LogRTSInputSystem);
 
 void FRTSInputSystemModule::StartupModule()
 {
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	HandleRlCommandHandlerInjection();
+#endif
+
 	UGameplayTagsManager& TagsManager = UGameplayTagsManager::Get();
 	TagsManager.AddNativeGameplayTag(FName(TEXT("RTS.Command.Move")), TEXT("Default RTS unit move command"));
 	TagsManager.AddNativeGameplayTag(FName(TEXT("RTS.Command.Attack")), TEXT("Default RTS unit attack command"));
@@ -89,12 +98,40 @@ void FRTSInputSystemModule::StartupModule()
 	RTSUnitTypeProtocol::GetSettings();
 }
 
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+void FRTSInputSystemModule::HandleRlCommandHandlerInjection()
+{
+	if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+	{
+		Subsystem->SetRlCommandHandler(MakeUnique<FRTSRlCommandHandler>());
+	}
+
+	// A new PIE session creates a new game instance, even if the module is already loaded.
+	WorldInitializationHandle = FWorldDelegates::OnPostWorldInitialization.AddLambda(
+		[](UWorld* World, const FWorldInitializationValues)
+		{
+			if (World && World->IsGameWorld())
+			{
+				if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+				{
+					Subsystem->SetRlCommandHandler(MakeUnique<FRTSRlCommandHandler>());
+				}
+			}
+		});
+}
+#endif
+
 void FRTSInputSystemModule::ShutdownModule()
 {
-	// This function may be called during shutdown to clean up your module.  For modules that support dynamic reloading,
-	// we call this function before unloading the module.
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	FWorldDelegates::OnPostWorldInitialization.Remove(WorldInitializationHandle);
+	if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+	{
+		Subsystem->SetRlCommandHandler(nullptr);
+	}
+#endif
 }
 
 #undef LOCTEXT_NAMESPACE
-	
+
 IMPLEMENT_MODULE(FRTSInputSystemModule, RTSInputSystem)

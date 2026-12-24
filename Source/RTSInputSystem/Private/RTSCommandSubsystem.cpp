@@ -12,6 +12,9 @@
 #include "FuncLibs/MassBattleFormationAlgorithms.h"
 #include "Components/MassBattleAgentComponent.h"
 #include "Fragments/Attack.h"
+#if __has_include("Fragments/Communication.h")
+#include "Fragments/Communication.h"
+#endif
 #include "Fragments/Move.h"
 #include "Fragments/Select.h"
 #include "Fragments/SubType.h"
@@ -25,6 +28,10 @@
 #include "RTSInputPanelSettings.h"
 #include "RTSMoveNavigationProvider.h"
 #include "RTSSelectionSubsystem.h"
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+#include "MassBattleSystemFuncLib.h"
+#include "VarSystem/MassBattleGlobalVarFunctionLibrary.h"
+#endif
 
 #include "Subsystems/MassBattleSubsystem.h"
 #include "Subsystems/MassBattleNetworkSubsystem.h"
@@ -39,6 +46,54 @@ DEFINE_LOG_CATEGORY_STATIC(LogRTSCommand, Log, All);
 
 namespace
 {
+	// Preserve v1 values 0 and 1 for ordinary orders. | 普通命令沿用 0 / 1，额外标志传递绝对高度与循环队列。
+	constexpr int32 OrderQueued = 1;
+	constexpr int32 OrderAbsoluteZ = 2;
+	constexpr int32 OrderLoop = 4;
+	constexpr int32 OrderFlagsMask = OrderQueued | OrderAbsoluteZ | OrderLoop;
+
+	template <typename TNetwork>
+	bool CanExecuteRTSOrder(const TNetwork& Network)
+	{
+		if (Network.IsInCommandExecution()) return true;
+		// The initialization window exists only in some framework versions. | 仅部分框架允许在关卡初始化阶段直接发令。
+		if constexpr (requires { Network.IsInLevelInitialization(); })
+		{
+			return Network.IsInLevelInitialization();
+		}
+		return false;
+	}
+
+	bool CanReceiveRTSOrder(UMassAPISubsystem& Mass, const FEntityHandle& Entity)
+	{
+		if (!Mass.IsValid(Entity)) return false;
+#if __has_include("Fragments/Communication.h")
+		const FCommunicationConfig* Config = Mass.GetFragmentPtr<FCommunicationConfig>(Entity);
+		if (Config && Config->bEnable)
+		{
+			const FCommunication* Communication = Mass.GetFragmentPtr<FCommunication>(Entity);
+			return Communication && Communication->bConnected;
+		}
+#endif
+		return true;
+	}
+
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	FAgentTaskVisualizationConfig MakeOrderVisualization(UObject* WorldContext, FColor Color, float Radius)
+	{
+		FAgentTaskVisualizationConfig Viz;
+		Viz.bEnabled = UMassBattleGlobalVarFunctionLibrary::GetEnableRlVisualization(WorldContext);
+		Viz.bDrawAgentMarker = false;
+		Viz.bDrawConnection = true;
+		Viz.bDrawGoalMarker = true;
+		Viz.Color = Color;
+		Viz.Duration = 1.f;
+		Viz.LineThickness = 0.f;
+		Viz.GoalMarkerRadius = Radius;
+		return Viz;
+	}
+#endif
+
 	const FName MoveTagName(TEXT("RTS.Command.Move"));
 	const FName AttackTagName(TEXT("RTS.Command.Attack"));
 	const FName StopTagName(TEXT("RTS.Command.Stop"));
@@ -80,6 +135,7 @@ void URTSCommandSubsystem::Deinitialize()
 	CommandGenerations.Reset();
 	PendingAdvances.Reset();
 	QueuedLocationCommands.Reset();
+	ActiveLoopCommands.Reset();
 	ActiveQueuedLocationEntities.Reset();
 	ActiveCommandTags.Reset();
 	Super::Deinitialize();
@@ -142,7 +198,8 @@ bool URTSCommandSubsystem::IsRTSLockstepCommand(FName Tag)
 
 bool URTSCommandSubsystem::SubmitLockstepCommand(FGameplayTag Tag,
     const TArray<FEntityHandle>& Entities, const FVector* Location,
-    FEntityHandle Target, bool bQueue, ERTSMoveNavigationScale Scale)
+    FEntityHandle Target, bool bQueue, ERTSMoveNavigationScale Scale,
+    bool bAbsolutePos, bool bLoop)
 {
     ULocalPlayer* LocalPlayer = GetLocalPlayer();
     APlayerController* Controller = LocalPlayer ? LocalPlayer->GetPlayerController(GetWorld()) : nullptr;
@@ -160,8 +217,11 @@ bool URTSCommandSubsystem::SubmitLockstepCommand(FGameplayTag Tag,
     if (Ids.IsEmpty()) return false;
     Ids.Sort();
     // 受令句柄 → 网络 UID 去重与排序 → 锁步载荷
-    // 整数载荷依次记录版本、排队、导航尺度、目标 UID 与受令单位 UID。
-    TArray<int32> Payload{1, bQueue ? 1 : 0, static_cast<int32>(Scale), TargetId};
+    // 整数载荷依次记录版本、命令标志、导航尺度、目标 UID 与受令单位 UID。
+    const int32 OrderFlags = (bQueue ? OrderQueued : 0)
+        | (Location && bAbsolutePos ? OrderAbsoluteZ : 0)
+        | (Location && bQueue && bLoop ? OrderLoop : 0);
+    TArray<int32> Payload{1, OrderFlags, static_cast<int32>(Scale), TargetId};
     Payload.Append(Ids);
     TArray<float> Coordinates;
     if (Location) Coordinates = {static_cast<float>(Location->X), static_cast<float>(Location->Y), static_cast<float>(Location->Z)};
@@ -195,10 +255,15 @@ void URTSCommandSubsystem::ExecuteLockstepCommand(const FMassBattleNetCommand& C
     }
     if (Command.CommandTag != GetInputCommandTag() || Command.NamePayload.Num() != 1
         || Command.IntPayload.Num() < 5 || Command.IntPayload[0] != 1
-        || (Command.IntPayload[1] != 0 && Command.IntPayload[1] != 1)
+        || (Command.IntPayload[1] & ~OrderFlagsMask) != 0
         || Command.IntPayload[2] < static_cast<int32>(ERTSMoveNavigationScale::Auto)
         || Command.IntPayload[2] > static_cast<int32>(ERTSMoveNavigationScale::Strategic)
         || (Command.FloatPayload.Num() != 0 && Command.FloatPayload.Num() != 3)) return;
+    const int32 OrderFlags = Command.IntPayload[1];
+    const bool bQueue = (OrderFlags & OrderQueued) != 0;
+    const bool bAbsolutePos = (OrderFlags & OrderAbsoluteZ) != 0;
+    const bool bLoop = (OrderFlags & OrderLoop) != 0;
+    if ((bLoop && !bQueue) || ((bAbsolutePos || bLoop) && Command.FloatPayload.IsEmpty())) return;
     const FGameplayTag Tag = GetCommandTag(Command.NamePayload[0]);
     if (Tag != GetCommandTag(MoveTagName) && Tag != GetCommandTag(AttackTagName)
         && Tag != GetCommandTag(StopTagName) && Tag != GetCommandTag(HoldTagName)
@@ -238,8 +303,9 @@ void URTSCommandSubsystem::ExecuteLockstepCommand(const FMassBattleNetCommand& C
     const FEntityHandle Target = Network->LookupEntityByUniqueID(Command.IntPayload[3]);
     UE_LOG(LogRTSCommand, Log, TEXT("RTS order executing: Tick=%d Tag=%s Units=%d"),
         Command.ExecuteTick, *Tag.ToString(), Entities.Num());
-    ExecuteCommand(Tag, Entities, Command.FloatPayload.Num() == 3 ? &Location : nullptr,
-        Target, Command.IntPayload[1] != 0, static_cast<ERTSMoveNavigationScale>(Command.IntPayload[2]));
+    IssueCommandForEntities(this, Tag, Entities, Command.FloatPayload.Num() == 3 ? &Location : nullptr,
+        Target, bQueue, static_cast<ERTSMoveNavigationScale>(Command.IntPayload[2]),
+        {}, false, 0.f, nullptr, bAbsolutePos, bLoop);
 }
 
 TArray<URTSCommandSubsystem*> URTSCommandSubsystem::GetWorldCommandOwners(UObject* WorldContext)
@@ -398,11 +464,24 @@ void URTSCommandSubsystem::RecordCommandTag(const TArray<FEntityHandle>& Entitie
 	{
 		return;
 	}
+#if __has_include("Fragments/Communication.h")
+	const UMassBattleSubsystem* Battle = UMassBattleSubsystem::GetPtr(this);
+	const float Now = Battle ? static_cast<float>(Battle->GetSimulationTime()) : 0.f;
+#endif
 	for (const FEntityHandle& Entity : Entities)
 	{
 		if (Mass->IsValid(Entity))
 		{
 			ActiveCommandTags.FindOrAdd(Entity) = Tag;
+#if __has_include("Fragments/Communication.h")
+			if (Battle)
+			{
+				if (FCommunication* Communication = Mass->GetFragmentPtr<FCommunication>(Entity))
+				{
+					Communication->RecordCommand(Now);
+				}
+			}
+#endif
 		}
 	}
 
@@ -423,7 +502,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	const TArray<FEntityHandle>& Entities, const FVector* Location, FEntityHandle Target,
 	bool bQueue, ERTSMoveNavigationScale NavigationScale,
 	const FRTSCommandTasksPrepared& TasksPrepared, bool bTargetBehaviorsCanInterrupt,
-	float AcceptanceRadiusOverride, bool* bNavigationRejected)
+	float AcceptanceRadiusOverride, bool* bNavigationRejected, bool bAbsolutePos, bool bLoop)
 {
 	if (bNavigationRejected) *bNavigationRejected = false;
 	if (!WorldContext || !WorldContext->GetWorld() || !Tag.IsValid() || Entities.IsEmpty()
@@ -437,8 +516,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	if (!InputOwner && !Owners.IsEmpty()) InputOwner = Owners[0];
 	const auto* Battle = UMassBattleSubsystem::GetPtr(WorldContext);
 	const auto* Network = UMassBattleNetworkSubsystem::GetPtr(WorldContext);
-	if (Battle && Battle->bNetworkedMode && (!Network
-		|| (!Network->IsInCommandExecution() && !Network->IsInLevelInitialization())))
+	if (Battle && Battle->bNetworkedMode && (!Network || !CanExecuteRTSOrder(*Network)))
 	{
 		// A native observer belongs to the already accepted execution. Strategic
 		// records supply it when their existing lockstep command is consumed.
@@ -446,7 +524,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		{
 			return false;
 		}
-		return InputOwner->SubmitLockstepCommand(Tag, Entities, Location, Target, bQueue, NavigationScale);
+		return InputOwner->SubmitLockstepCommand(Tag, Entities, Location, Target, bQueue, NavigationScale, bAbsolutePos, bLoop);
 	}
 
 	const FGameplayTag MoveTag = GetCommandTag(MoveTagName);
@@ -459,13 +537,47 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		return false;
 	}
 	const bool bHasTarget = UMassAPIFuncLib::IsValid(WorldContext, Target);
-	const  auto ClearReplacedOrders = [&Owners, &Entities, bQueue]()
+	// Check links before replacing orders. | 在替换队列之前排除失联单位。
+	UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(WorldContext);
+	if (!Mass) return false;
+	const URTSInputPanelSettings* CommandSettings = nullptr;
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	// Picker and RL orders bypass the selection's command groups. | 拾取器和 RL 可绕过命令组，需独立校验卡片能力。
+	if (!WorldContext->IsA<URTSSelectionSubsystem>() && !FRTSMoveNavigationProviderRegistry::HasProvider(WorldContext))
+	{
+		CommandSettings = RTSUnitTypeProtocol::GetSettings();
+	}
+#endif
+	const TArray<FEntityHandle> CompatibleEntities = Entities.FilterByPredicate([&](const FEntityHandle& Entity)
+	{
+		if (!CanReceiveRTSOrder(*Mass, Entity)) return false;
+		if (!CommandSettings) return true;
+
+		const FSubType* SubType = Mass->GetFragmentPtr<FSubType>(Entity);
+		const FNetworking* Networking = Mass->GetFragmentPtr<FNetworking>(Entity);
+		const FRTSMassUnitTypeProtocol* Protocol = RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(
+			CommandSettings, Networking ? Networking->Key : NAME_None, SubType ? SubType->Index : INDEX_NONE);
+		if (Protocol && !RTSUnitTypeProtocol::ExposesCommandButton(CommandSettings, *Protocol, Tag)) return false;
+
+		const FMove* Move = Mass->GetFragmentPtr<FMove>(Entity);
+		const bool bCanMove = Move && Move->bEnable;
+		if (Tag == MoveTag || Tag == PatrolTag) return bCanMove;
+
+		const FAttack* Attack = Mass->GetFragmentPtr<FAttack>(Entity);
+		const bool bCanAttack = (Attack && Attack->bEnable)
+			|| (Protocol && RTSUnitTypeProtocol::ExposesCommandButton(CommandSettings, *Protocol, AttackTag));
+		if (Tag == AttackTag) return bCanAttack && (bHasTarget || bCanMove);
+		return bCanMove || bCanAttack;
+	});
+	if (CompatibleEntities.IsEmpty()) return false;
+
+	const auto ClearReplacedOrders = [&Owners, &CompatibleEntities, bQueue]()
 	{
 		if (!bQueue)
 		{
 			for (URTSCommandSubsystem* Owner : Owners)
 			{
-				Owner->ClearQueuedLocationCommands(Entities);
+				Owner->ClearQueuedLocationCommands(CompatibleEntities);
 			}
 		}
 	};
@@ -477,13 +589,13 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		ClearReplacedOrders();
 		if (TasksPrepared) TasksPrepared(MoveTasks, ChaseTask);
 	};
-	const auto RecordAccepted = [&Owners, &Entities, Tag](bool bAccepted)
+	const auto RecordAccepted = [&Owners, &CompatibleEntities, Tag](bool bAccepted)
 	{
 		if (bAccepted)
 		{
 			for (URTSCommandSubsystem* Owner : Owners)
 			{
-				Owner->RecordCommandTag(Entities, Tag);
+				Owner->RecordCommandTag(CompatibleEntities, Tag);
 			}
 		}
 		return bAccepted;
@@ -492,12 +604,12 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	if (Tag == StopTag || Tag == HoldTag)
 	{
 		ClearReplacedOrders();
-		URTSAgentOrderState::Stop(WorldContext, Entities);
+		URTSAgentOrderState::Stop(WorldContext, CompatibleEntities);
 		return RecordAccepted(true);
 	}
 	if (Tag == AttackTag && bHasTarget)
 	{
-		return RecordAccepted(IssueAttackTarget(WorldContext, Entities, Target,
+		return RecordAccepted(IssueAttackTarget(WorldContext, CompatibleEntities, Target,
 			PrepareAcceptedTasks, bTargetBehaviorsCanInterrupt));
 	}
 	if (Tag == MoveTag && !Location && bHasTarget && !bQueue)
@@ -508,7 +620,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		FMBMoveFailCondition FailCondition;
 		FailCondition.StuckTimeLimit = 0.0f;
 		UMassBattleBPTaskAgentsMoveTo* MoveTask = UMassBattleBPTaskAgentsMoveTo::AgentsMoveTo(
-			WorldContext, Entities, MoveTemp(Goal), FMBMoveNavigation(), FailCondition, false);
+			WorldContext, CompatibleEntities, MoveTemp(Goal), FMBMoveNavigation(), FailCondition, false);
 		if (!MoveTask) return false;
 		PrepareAcceptedTasks({MoveTask}, nullptr);
 		MoveTask->Activate();
@@ -518,11 +630,11 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	if (bQueue)
 	{
 		if (!InputOwner || TasksPrepared) return false;
-		InputOwner->QueueLocationCommand(Tag, Entities, *Location, Tag == AttackTag, NavigationScale);
+		InputOwner->QueueLocationCommand(Tag, CompatibleEntities, *Location, Tag == AttackTag, NavigationScale, bAbsolutePos, bLoop);
 		return true;
 	}
-	return RecordAccepted(IssueMoveTo(WorldContext, Entities, *Location,
-		Tag == AttackTag, NavigationScale, PrepareAcceptedTasks, AcceptanceRadiusOverride, bNavigationRejected));
+	return RecordAccepted(IssueMoveTo(WorldContext, CompatibleEntities, *Location,
+		Tag == AttackTag, NavigationScale, PrepareAcceptedTasks, AcceptanceRadiusOverride, bNavigationRejected, bAbsolutePos));
 }
 
 bool URTSCommandSubsystem::IsEntityMoving(const FEntityHandle& Entity) const
@@ -550,31 +662,29 @@ void URTSCommandSubsystem::QueueLocationCommand(
 	const TArray<FEntityHandle>& SelectedEntities,
 	const FVector& Location,
 	bool bCanInterrupt,
-	ERTSMoveNavigationScale NavigationScale)
+	ERTSMoveNavigationScale NavigationScale,
+	bool bAbsolutePos, bool bLoop)
 {
 	constexpr int32 MaxQueuedCommandsPerEntity = 64;
-	UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(this);
+	FQueuedLocationCommand Order;
+	Order.Tag = Tag;
+	Order.Location = Location;
+	Order.bCanInterrupt = bCanInterrupt;
+	Order.NavigationScale = NavigationScale;
+	Order.bAbsolutePos = bAbsolutePos;
+	Order.bLoop = bLoop;
+
 	TArray<FEntityHandle> ImmediateEntities;
 	ImmediateEntities.Reserve(SelectedEntities.Num());
-
 	for (const FEntityHandle& Entity : SelectedEntities)
 	{
-		if (!Mass || !Mass->IsValid(Entity))
-		{
-			continue;
-		}
-
 		if (ActiveQueuedLocationEntities.Contains(Entity) || IsEntityMoving(Entity))
 		{
-			FQueuedLocationCommand Order;
-			Order.Tag = Tag;
-			Order.Location = Location;
-			Order.bCanInterrupt = bCanInterrupt;
-			Order.NavigationScale = NavigationScale;
 			TArray<FQueuedLocationCommand>& Queue = QueuedLocationCommands.FindOrAdd(Entity);
-			if (Queue.Num() < MaxQueuedCommandsPerEntity)
+			const int32 Reserved = ActiveLoopCommands.Contains(Entity) ? 1 : 0;
+			if (Queue.Num() + Reserved < MaxQueuedCommandsPerEntity)
 			{
-				Queue.Add(MoveTemp(Order));
+				Queue.Add(Order);
 			}
 			ActiveQueuedLocationEntities.Add(Entity);
 			continue;
@@ -584,11 +694,14 @@ void URTSCommandSubsystem::QueueLocationCommand(
 	}
 
 	if (!ImmediateEntities.IsEmpty()
-		&& IssueMoveTo(this, ImmediateEntities, Location, bCanInterrupt, NavigationScale))
+		&& IssueMoveTo(this, ImmediateEntities, Location, bCanInterrupt, NavigationScale, {}, 0.f, nullptr, bAbsolutePos))
 	{
-		for (const FEntityHandle& Entity : ImmediateEntities)
+		if (bLoop)
 		{
-			ActiveQueuedLocationEntities.Add(Entity);
+			for (const FEntityHandle& Entity : ImmediateEntities)
+			{
+				ActiveLoopCommands.Add(Entity, Order);
+			}
 		}
 		for (URTSCommandSubsystem* Owner : GetWorldCommandOwners(this))
 		{
@@ -603,10 +716,20 @@ void URTSCommandSubsystem::ClearQueuedLocationCommands(const TArray<FEntityHandl
 	{
 		++CommandGenerations.FindOrAdd(Entity);
 		PendingAdvances.Remove(Entity);
+		ActiveLoopCommands.Remove(Entity);
 		QueuedLocationCommands.Remove(Entity);
 		ActiveQueuedLocationEntities.Remove(Entity);
 	}
 
+}
+
+void URTSCommandSubsystem::ClearQueuedLocationCommands_S(UObject* WorldContext, const TArray<FEntityHandle>& Entities)
+{
+	const TArray<URTSCommandSubsystem*> Owners = GetWorldCommandOwners(WorldContext);
+	for (URTSCommandSubsystem* Owner : Owners)
+	{
+		Owner->ClearQueuedLocationCommands(Entities);
+	}
 }
 
 void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
@@ -624,13 +747,20 @@ void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
 	for (const FEntityHandle& Entity : Entities)
 	{
 		ActiveQueuedLocationEntities.Remove(Entity);
-		if (!Mass || !Mass->IsValid(Entity))
+		if (!Mass || !CanReceiveRTSOrder(*Mass, Entity))
 		{
+			ActiveLoopCommands.Remove(Entity);
 			QueuedLocationCommands.Remove(Entity);
 			ActiveCommandTags.Remove(Entity);
+			if (Mass && Mass->IsValid(Entity)) OnLocationOrderQueueIdle.Broadcast(Entity);
 			continue;
 		}
 
+		FQueuedLocationCommand CompletedLoop;
+		if (ActiveLoopCommands.RemoveAndCopyValue(Entity, CompletedLoop))
+		{
+			QueuedLocationCommands.FindOrAdd(Entity).Add(MoveTemp(CompletedLoop));
+		}
 		TArray<FQueuedLocationCommand>* Queue = QueuedLocationCommands.Find(Entity);
 		if (!Queue || Queue->IsEmpty())
 		{
@@ -652,6 +782,8 @@ void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
 				return Candidate.Order.Tag == NextOrder.Tag
 					&& Candidate.Order.bCanInterrupt == NextOrder.bCanInterrupt
 					&& Candidate.Order.NavigationScale == NextOrder.NavigationScale
+					&& Candidate.Order.bAbsolutePos == NextOrder.bAbsolutePos
+					&& Candidate.Order.bLoop == NextOrder.bLoop
 					&& Candidate.Order.Location.Equals(NextOrder.Location, 1.0);
 			});
 		if (!TargetBatch)
@@ -675,8 +807,16 @@ void URTSCommandSubsystem::AdvanceQueuedLocationCommands(
 			Batch.Entities,
 			Batch.Order.Location,
 			Batch.Order.bCanInterrupt,
-			Batch.Order.NavigationScale))
+			Batch.Order.NavigationScale, {}, 0.f, nullptr,
+			Batch.Order.bAbsolutePos))
 		{
+			if (Batch.Order.bLoop)
+			{
+				for (const FEntityHandle& Entity : Batch.Entities)
+				{
+					ActiveLoopCommands.Add(Entity, Batch.Order);
+				}
+			}
 			for (URTSCommandSubsystem* Owner : Owners)
 			{
 				Owner->RecordCommandTag(Batch.Entities, Batch.Order.Tag);
@@ -746,11 +886,10 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 	bool bCanInterrupt,
 	ERTSMoveNavigationScale NavigationScale,
 	const FRTSCommandTasksPrepared& TasksPrepared, float AcceptanceRadiusOverride,
-	bool* bNavigationRejected)
+	bool* bNavigationRejected, bool bAbsolutePos)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(RTS_IssueMoveTo);
-	// Auto remains unresolved so the original provider compares tactical/city
-	// route costs. Explicit Strategic remains the caller's navigation parameter.
+	// Preserve explicit strategic orders and the default tactical routing. | 保留显式战略命令与默认战术导航。
 	TArray<FRTSMoveNavigationBatch> Batches;
 	if (!FRTSMoveNavigationProviderRegistry::BuildBatches(
 		WorldContext, SelectedEntities, Location, Batches,
@@ -779,10 +918,166 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 	const TArray<URTSCommandSubsystem*> Owners = GetWorldCommandOwners(WorldContext);
 	URTSCommandSubsystem* QueueOwner = Cast<URTSCommandSubsystem>(WorldContext);
 	if (!QueueOwner && !Owners.IsEmpty()) QueueOwner = Owners[0];
+	// ── Move-order formation: one deterministic slot per unit ────────────────
+	// Ordering a group to a single point is a normal RTS request (right-click a
+	// squad, rally to a flag). Sharing one goal point makes the Move layer's
+	// fixed arrival circle the only acceptance test, so once it is full the
+	// outer units can never enter it and orbit instead. Generating slots here
+	// removes the capacity problem at its source: each unit gets its own goal.
+	//
+	// Synchronous generation (GenerateCircularFormation → GenerateCircularSlotPositions
+	// + AssignPositionsFromData). The async variant is deliberately not used: the
+	// command has to have Goal.Locations ready in the same frame it dispatches
+	// AgentsMoveTo. Determinism: no random offset and no ground/obstacle traces,
+	// so slots are a pure function of the selection's current state, the batch
+	// goal and these settings — peers replaying the command derive the same slots.
+	const URTSInputPanelSettings* FormationSettings = RTSUnitTypeProtocol::GetSettings();
+	// Resolve provider-authored slots once. | 先采用项目导航提供的槽位，只有未分配目标的批次参与自动编队。
+	TArray<FEntityHandle> FormationEntities;
+	for (FRTSMoveNavigationBatch& Batch : Batches)
+	{
+		if (Batch.Entities.IsEmpty()) continue;
+		if (Batch.BuildGoalLocations)
+		{
+			TArray<FVector> Goals = Batch.BuildGoalLocations(Batch.Entities, Batch.Goal);
+			if (!Goals.IsEmpty()) Batch.GoalLocations = MoveTemp(Goals);
+		}
+		if (Batch.GoalLocations.IsEmpty()) FormationEntities.Append(Batch.Entities);
+	}
+	bool bUseFormation = FormationSettings && FormationSettings->bEnableMoveFormation
+		&& FormationEntities.Num() > 1;
+
+	// Formation center is the batch goal. When every batch shares one center
+	// (the stock provider's behavior) a single global formation is generated:
+	// generating per batch would lay one ring per batch on the same center and
+	// overlap them. Distinct centers (custom providers) fall back to per-batch.
+	const FVector* FormationCenter = nullptr;
+	bool bSharedFormationCenter = true;
+	if (bUseFormation)
+	{
+		for (const FRTSMoveNavigationBatch& Batch : Batches)
+		{
+			if (Batch.Entities.IsEmpty() || !Batch.GoalLocations.IsEmpty()) continue;
+			if (!FormationCenter) { FormationCenter = &Batch.Goal; continue; }
+			if (!Batch.Goal.Equals(*FormationCenter, 1.0f))
+			{
+				bSharedFormationCenter = false;
+				break;
+			}
+		}
+		if (!FormationCenter) bUseFormation = false;
+	}
+
+	auto BuildFormationLocations = [&](const TArray<FEntityHandle>& Agents, const FVector& Center, TArray<FVector>& OutLocations) -> bool
+	{
+		OutLocations.Reset();
+		if (!FormationSettings || Agents.IsEmpty()) return false;
+
+		// Slot pitch comes from unit radius (same source as the Move layer's
+		// SelfRadius: Collider.Radius * Scale). Average rather than maximum: a
+		// couple of oversized units must not inflate the whole ring.
+		float RadiusSum = 0.f;
+		int32 RadiusCount = 0;
+		if (UMassAPISubsystem* FormationMA = UMassAPISubsystem::GetPtr(WorldContext))
+		{
+			for (const FEntityHandle& Agent : Agents)
+			{
+				const float Radius = UMassBattleFormationAlgorithms::ComputeAgentFormationRadius(
+					FormationMA, Agent, EAgentBoundMode::FromCollider, 1.f);
+				if (Radius > KINDA_SMALL_NUMBER)
+				{
+					RadiusSum += Radius;
+					RadiusCount++;
+				}
+			}
+		}
+		// No sampled radius (every handle stale) falls back to the framework's own
+		// default agent radius, so the pitch can never collapse to 0 — which would
+		// stack every slot on one point.
+		const float AverageRadius = RadiusCount > 0
+			? RadiusSum / static_cast<float>(RadiusCount)
+			: 34.f;
+
+		FAgentSpawnPolygonShapeData ShapeData;
+		// The polar lattice's tightest pair distance is the INNER ring's chord, not
+		// the pitch: ring radius = pitch*k with n = round(2*pi*k) points, so the
+		// chord is 2*pitch*k*sin(pi/n). At the default k = 0.5 that is 0.866*pitch
+		// (3 points) — the only place slots end up closer than the pitch; at
+		// k = 1.0 it becomes 6 points at radius = pitch and the dip disappears.
+		const float InnerRadiusScale = FMath::Clamp(FormationSettings->MoveFormationInnerRadiusScale, 0.5f, 3.f);
+		const int32 InnerRingPoints = FMath::Max(1, FMath::RoundToInt(2.f * UE_PI * InnerRadiusScale));
+		const float InnerChordFactor = InnerRingPoints > 1
+			? 2.f * InnerRadiusScale * FMath::Sin(UE_PI / static_cast<float>(InnerRingPoints))
+			: 1.f;
+		// Outer rings quantize their point count (round), which can shave ~2.5% off
+		// the chord, so the factor carries a safety margin.
+		constexpr float RingChordSafety = 0.97f;
+
+		float SlotPitch = 2.f * AverageRadius * FMath::Max(FormationSettings->MoveFormationSlotPitchScale, 1.f);
+		if (FormationSettings->MoveFormationMinSlotSpacing > 0.f)
+		{
+			// Invert the geometry: solve the pitch whose tightest chord equals the
+			// requested spacing, so the setting is a real lower bound rather than a
+			// nominal one.
+			const float RequiredPitch = FormationSettings->MoveFormationMinSlotSpacing
+				/ FMath::Max(InnerChordFactor * RingChordSafety, KINDA_SMALL_NUMBER);
+			SlotPitch = FMath::Max(SlotPitch, RequiredPitch);
+		}
+		ShapeData.InnerRadius = SlotPitch * InnerRadiusScale;
+		ShapeData.Spacing = FVector2D(SlotPitch, SlotPitch);
+		ShapeData.SectorAngle = 360.f;
+		ShapeData.Segments = 0;               // < 3 means circle
+		ShapeData.ShapeDirection = FVector::ForwardVector;
+		ShapeData.SlotCountMargin = FormationSettings->MoveFormationSlotCountMargin;
+		ShapeData.Offset = 0.f;               // determinism: no random offset
+		// Ground/obstacle types stay empty on purpose: the command path performs
+		// no traces, so terrain handling remains the Move layer's business.
+
+		UMassBattleFuncLib::GenerateCircularFormation(
+			WorldContext, Agents, Center, ShapeData,
+			FormationSettings->MoveFormationAssignmentMode, OutLocations,
+			EAgentBoundMode::FromCollider, 1.f);
+
+		// 1:1 contract: OutLocations is index-aligned with Agents, dropped ghosts
+		// scatter to the center. A mismatch means generation failed and the
+		// caller falls back to the shared batch goal.
+		return OutLocations.Num() == Agents.Num();
+	};
+
+	TArray<FVector> SharedFormationLocations;
+	TMap<FEntityHandle, FVector> SharedFormationByEntity;
+	if (bUseFormation && bSharedFormationCenter)
+	{
+		if (BuildFormationLocations(FormationEntities, *FormationCenter, SharedFormationLocations))
+		{
+			SharedFormationByEntity.Reserve(FormationEntities.Num());
+			for (int32 Index = 0; Index < FormationEntities.Num(); ++Index)
+			{
+				SharedFormationByEntity.Add(FormationEntities[Index], SharedFormationLocations[Index]);
+			}
+		}
+		else
+		{
+			bUseFormation = false;
+			UE_LOG(LogRTSCommand, Warning,
+				TEXT("Move formation generation failed for %d units; falling back to a shared goal."),
+				FormationEntities.Num());
+		}
+	}
+
 	TArray<UMassBattleBPTaskAgentsMoveTo*> MoveTasks;
 	TArray<const FRTSMoveNavigationBatch*> TaskBatches;
 	MoveTasks.Reserve(Batches.Num());
 	TaskBatches.Reserve(Batches.Num());
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	const bool bHasProvider = FRTSMoveNavigationProviderRegistry::HasProvider(WorldContext);
+	TArray<FEntityHandle> ArrowEntities;
+	TArray<FVector> ArrowLocations;
+	ArrowEntities.Reserve(SelectedEntities.Num());
+	ArrowLocations.Reserve(SelectedEntities.Num());
+	const FAgentTaskVisualizationConfig Viz = MakeOrderVisualization(
+		WorldContext, bCanInterrupt ? FColor::Blue : FColor::Green, 100.f);
+#endif
 	FMBMoveFailCondition MoveFailCondition;
 	// Normal terrain speeds can be below the native stuck threshold. Keep the
 	// original player/strategic order until arrival or replacement.
@@ -794,19 +1089,65 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 		if (Batch.Entities.IsEmpty()) continue;
 		FMBMoveGoal Goal;
 		Goal.GoalType = EMBMoveGoalType::Location;
-		Goal.Locations = Batch.BuildGoalLocations
-					? Batch.BuildGoalLocations(Batch.Entities, Batch.Goal)
-					: Batch.GoalLocations;
-		        if (Goal.Locations.IsEmpty())
-		        {
-		            Goal.Locations.Init(Batch.Goal, Batch.Entities.Num());
-		        }
-		        UE_LOG(LogRTSCommand, Verbose, TEXT("Move command batch: Units=%d Navigation=%s Layer=%d Goals=%d"),
-		            Batch.Entities.Num(), GetNavigationModeName(Batch.Navigation.Mode), Batch.Navigation.FlowFieldLayer.LayerID,
-		            Goal.Locations.Num());
-		if (UMassBattleBPTaskAgentsMoveTo* MoveTask = URTSAgentsMoveToTask::Create(
-			WorldContext, Batch.Entities, MoveTemp(Goal), Batch.Navigation, MoveFailCondition, bCanInterrupt))
+		if (bAbsolutePos)
 		{
+			Goal.GoalZMode = EMBGoalZMode::Absolute;
+		}
+		if (!Batch.GoalLocations.IsEmpty())
+		{
+			Goal.Locations = Batch.GoalLocations;
+			// Native tasks reuse the last slot when fewer goals are supplied. | 对齐原生任务的末点复用规则。
+			Goal.Locations.SetNum(FMath::Min(Goal.Locations.Num(), Batch.Entities.Num()));
+			const FVector LastGoal = Goal.Locations.Last();
+			while (Goal.Locations.Num() < Batch.Entities.Num()) Goal.Locations.Add(LastGoal);
+		}
+		else if (bUseFormation && bSharedFormationCenter)
+		{
+			Goal.Locations.Reserve(Batch.Entities.Num());
+			for (const FEntityHandle& Entity : Batch.Entities)
+			{
+				const FVector* Slot = SharedFormationByEntity.Find(Entity);
+				Goal.Locations.Add(Slot ? *Slot : Batch.Goal);
+			}
+		}
+		else if (!bUseFormation || !BuildFormationLocations(Batch.Entities, Batch.Goal, Goal.Locations))
+		{
+			Goal.Locations.Init(Batch.Goal, Batch.Entities.Num());
+		}
+
+		UE_LOG(LogRTSCommand, Verbose, TEXT("Move command batch: Units=%d Navigation=%s Layer=%d Goals=%d"),
+			Batch.Entities.Num(), GetNavigationModeName(Batch.Navigation.Mode), Batch.Navigation.FlowFieldLayer.LayerID,
+			Goal.Locations.Num());
+
+		// Direct project tasks rely on the project's movement processor. Absolute Z and
+		// other navigation modes require the native task. | 项目 Direct 任务依赖项目处理器，绝对高度及其他导航模式用原生任务。
+		UMassBattleBPTaskAgentsMoveTo* MoveTask = nullptr;
+		bool bUseProjectTask = Batch.Navigation.Mode == ENavMode::Direct && !bAbsolutePos;
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+		bUseProjectTask &= bHasProvider;
+#endif
+		if (bUseProjectTask)
+		{
+			MoveTask = URTSAgentsMoveToTask::Create(
+				WorldContext, Batch.Entities, Goal, Batch.Navigation, MoveFailCondition, bCanInterrupt);
+		}
+		else
+		{
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+			MoveTask = UMassBattleBPTaskAgentsMoveTo::AgentsMoveTo(
+				WorldContext, Batch.Entities, Goal, Batch.Navigation, MoveFailCondition, bCanInterrupt, Viz);
+#else
+			MoveTask = UMassBattleBPTaskAgentsMoveTo::AgentsMoveTo(
+				WorldContext, Batch.Entities, MoveTemp(Goal), Batch.Navigation, MoveFailCondition, bCanInterrupt);
+#endif
+		}
+		if (MoveTask)
+		{
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+			// Only successful batches contribute to the HUD target. | 只登记已创建任务的批次。
+			ArrowEntities.Append(Batch.Entities);
+			ArrowLocations.Append(Goal.Locations);
+#endif
 			if (QueueOwner)
 			{
 				MoveTask->OnAgentSuccess.AddDynamic(QueueOwner, &URTSCommandSubsystem::HandleMoveTaskResolved);
@@ -818,6 +1159,9 @@ bool URTSCommandSubsystem::IssueMoveTo(UObject* WorldContext,
 		}
 	}
 	if (MoveTasks.IsEmpty()) return false;
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	UMassBattleSystemFuncLib::RecordGroupMoveTargetsByEntity(WorldContext, ArrowEntities, ArrowLocations);
+#endif
 	// The whole accepted batch is known before binding a business observer,
 	// including tasks that can finish synchronously during Activate.
 	if (TasksPrepared) TasksPrepared(MoveTasks, nullptr);
@@ -844,8 +1188,27 @@ bool URTSCommandSubsystem::IssueAttackTarget(UObject* WorldContext,
 	const FRTSCommandTasksPrepared& TasksPrepared, bool bTargetBehaviorsCanInterrupt)
 {
 	if (!UMassAPIFuncLib::IsValid(WorldContext, TargetHandle)) return false;
-	if (UMassBattleBPTaskAgentsChaseAttack* ChaseTask = URTSAgentsChaseAttackTask::Create(
-		WorldContext, SelectedEntities, TargetHandle, bTargetBehaviorsCanInterrupt))
+	UMassBattleBPTaskAgentsChaseAttack* ChaseTask = nullptr;
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	if (!FRTSMoveNavigationProviderRegistry::HasProvider(WorldContext))
+	{
+		// Keep the right-click chase timeout and its larger reticle. | 保留右键追击的超时与较大目标环。
+		const bool bSelectionOrder = WorldContext->IsA<URTSSelectionSubsystem>();
+		FMBMoveFailCondition ChaseFailCondition;
+		ChaseFailCondition.StuckTimeLimit = bSelectionOrder ? 6.f : 0.f;
+		if (bSelectionOrder) ChaseFailCondition.StuckVelocityThreshold = 100.f;
+		const FAgentTaskVisualizationConfig Viz = MakeOrderVisualization(
+			WorldContext, FColor::Red, bSelectionOrder ? 200.f : 100.f);
+		ChaseTask = UMassBattleBPTaskAgentsChaseAttack::AgentsChaseAttack(
+			WorldContext, SelectedEntities, TargetHandle, bTargetBehaviorsCanInterrupt, ChaseFailCondition, Viz);
+	}
+	else
+#endif
+	{
+		ChaseTask = URTSAgentsChaseAttackTask::Create(
+			WorldContext, SelectedEntities, TargetHandle, bTargetBehaviorsCanInterrupt);
+	}
+	if (ChaseTask)
 	{
 		if (TasksPrepared) TasksPrepared({}, ChaseTask);
 		ChaseTask->Activate();

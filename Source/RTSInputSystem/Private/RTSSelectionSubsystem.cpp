@@ -32,7 +32,10 @@
 #include "DataAssets/MassBattleAgentConfigDataAsset.h"
 #include "Fragments/Health.h"
 #include "Fragments/Render.h"
-#include "Rendering/MassBattleAgentRenderer.h"
+#include "RTSBattleRenderers.h"
+#include "RTSInputRouter.h"
+#include "RTSInputState.h"
+#include "UObject/UObjectIterator.h"
 #include "Subsystems/MassBattleSubsystem.h"
 #include "NiagaraDataInterfaceArrayFunctionLibrary.h"
 #include "Fragments/Attack.h"
@@ -60,6 +63,8 @@
 #include "GameFramework/GameStateBase.h"
 
 DEFINE_LOG_CATEGORY(LogORTSSelection);
+
+TWeakObjectPtr<URTSSelectionSubsystem> URTSSelectionSubsystem::Instance;
 
 void URTSSelectionSubsystem::RequestCommandRefresh()
 {
@@ -866,6 +871,8 @@ void URTSSelectionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 			TEXT("/RTSInputSystem/CommandIcons"), TEXT("/RTSInputSystem/Portraits")} );
 	PreloadConfiguredAssets();
 
+	Instance = this;
+
     // C++ Auto-Config Grid (Transient)
     // If no grid is provided, use the built-in MassBattle unit grid.
     if (DefaultEntityGrid.IsNull())
@@ -954,6 +961,10 @@ void URTSSelectionSubsystem::PreloadConfiguredAssets()
 
 void URTSSelectionSubsystem::Deinitialize()
 {
+	if (Instance.Get() == this)
+	{
+		Instance.Reset();
+	}
 	if (PreloadedAssetsHandle.IsValid())
 	{
 		PreloadedAssetsHandle->ReleaseHandle();
@@ -1201,9 +1212,29 @@ bool URTSSelectionSubsystem::IsEntityControllable(const FEntityHandle& Handle) c
 		return false;
 	}
 
+	// MASSSIM 管理员可跨队操作。普通玩家仍须通过本地队伍检查。
+	if (PlayerTeamIndex == 127)
+	{
+		return true;
+	}
 	const FTeam* Team = EntityManager.GetFragmentDataPtr<FTeam>(NativeHandle);
+	if (!Team || Team->index != PlayerTeamIndex)
+	{
+		return false;
+	}
 	const FSelect* Select = EntityManager.GetFragmentDataPtr<FSelect>(NativeHandle);
-	return Team && Team->index == PlayerTeamIndex && (!Select || Select->bEnable);
+	if (!Select || Select->bEnable)
+	{
+		return true;
+	}
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+	// MASSSIM 路由下 bEnable 只控制选中特效，独立 RTS 仍用它限制选择。
+	const APlayerController* Controller = GetLocalPlayer()->GetPlayerController(World);
+	const URTSInputRouter* Router = Controller ? Controller->FindComponentByClass<URTSInputRouter>() : nullptr;
+	return Router && Router->UsesExternalInputSetup();
+#else
+	return false;
+#endif
 }
 
 bool URTSSelectionSubsystem::IsActorControllable(const AActor* Actor) const
@@ -2543,6 +2574,89 @@ void URTSSelectionSubsystem::SelectGroup(const FString& GroupKey)
 	SetSelectedUnits(NewActors, NewEntities, ERTSSelectionModifier::Replace);
 }
 
+FString URTSSelectionSubsystem::GetSelectedUnitsTypeKey() const
+{
+	if (!SelectedEntities.IsEmpty())
+	{
+		return CreateUnitDataFromEntity(SelectedEntities[0]).TypeKey;
+	}
+	if (!SelectedActors.IsEmpty() && IsValid(SelectedActors[0]))
+	{
+		return GetActorGroupKey(SelectedActors[0]);
+	}
+	return FString();
+}
+
+int32 URTSSelectionSubsystem::SelectAllUnitsOfTypeKey(
+	const FString& TypeKey,
+	ERTSSelectionModifier Modifier)
+{
+	UWorld* World = GetWorld();
+	if (TypeKey.IsEmpty() || !World)
+	{
+		return 0;
+	}
+
+	const URTSInputPanelSettings* Settings = RTSUnitTypeProtocol::GetSettings();
+	TArray<AActor*> Actors;
+	TArray<FEntityHandle> Entities;
+
+	FEntityQuery EntityQuery;
+	EntityQuery.All<FTeam, FSubType>();
+	const TArray<FEntityHandle> Candidates = UMassAPIFuncLib::GetMatchingEntities(this, EntityQuery);
+
+	UMassEntitySubsystem* MassSubsystem = World->GetSubsystem<UMassEntitySubsystem>();
+	FMassEntityManager* EntityManager = MassSubsystem ? &MassSubsystem->GetMutableEntityManager() : nullptr;
+	for (const FEntityHandle& Handle : Candidates)
+	{
+		if (!IsEntityControllable(Handle) || !EntityManager)
+		{
+			continue;
+		}
+
+		const FMassEntityHandle NativeHandle(Handle.Index, Handle.Serial);
+		const FSubType* SubType = EntityManager->GetFragmentDataPtr<FSubType>(NativeHandle);
+		if (!SubType)
+		{
+			continue;
+		}
+
+		const FRTSMassUnitTypeProtocol* Protocol = FindMassUnitTypeProtocolForEntity(
+			Settings, *EntityManager, NativeHandle, SubType->Index);
+		if (GetMassProtocolTypeKey(Protocol, SubType->Index) == TypeKey)
+		{
+			Entities.Add(Handle);
+		}
+	}
+
+	// 只遍历可选组件，不做全世界 Actor 扫描。Mass 的可视代理已在上面处理。
+	for (TObjectIterator<URTSSelectable> It; It; ++It)
+	{
+		if (!It->IsRegistered() || It->GetWorld() != World)
+		{
+			continue;
+		}
+		AActor* Actor = It->GetOwner();
+		if (!IsActorControllable(Actor) || GetActorGroupKey(Actor) != TypeKey)
+		{
+			continue;
+		}
+		const UMassBattleAgentComponent* Proxy = Actor->FindComponentByClass<UMassBattleAgentComponent>();
+		if (!Proxy || !Proxy->GetEntityHandle().IsSet())
+		{
+			Actors.AddUnique(Actor);
+		}
+	}
+
+	if (Actors.IsEmpty() && Entities.IsEmpty() && Modifier != ERTSSelectionModifier::Replace)
+	{
+		return 0;
+	}
+
+	SetSelectedUnits(Actors, Entities, Modifier);
+	return Actors.Num() + Entities.Num();
+}
+
 FRTSUnitData URTSSelectionSubsystem::CreateUnitDataFromActor(AActor* Actor) const
 {
 	FRTSUnitData Data;
@@ -2628,7 +2742,11 @@ FRTSUnitData URTSSelectionSubsystem::CreateUnitDataFromEntity(const FEntityHandl
 					Data.SubTypeIndex = SubTypeIndex;
 					Data.TypeKey = GetMassProtocolTypeKey(Protocol, SubTypeIndex);
 					Data.GroupKey = Data.TypeKey;
-                    Data.Name = GetMassSubtypeDisplayName(SubTypeIndex);
+					Data.Name = Protocol ? Protocol->DisplayName.TrimStartAndEnd() : FString();
+					if (Data.Name.IsEmpty())
+					{
+						Data.Name = GetMassSubtypeDisplayName(SubTypeIndex);
+					}
 					const FName UnitAssetKey = !RuntimeUnitAssetPath.IsEmpty()
 						? FName(*RuntimeUnitAssetPath)
 						: NAME_None;
@@ -2841,7 +2959,7 @@ void URTSSelectionSubsystem::SubmitCommandContext(FGameplayTag CommandTag ,
     if (!QueueOverride.IsSet())
     {
         const APlayerController* Controller = GetLocalPlayer()->GetPlayerController(GetWorld());
-        bQueue = Controller && (Controller->IsInputKeyDown(EKeys::LeftShift) || Controller->IsInputKeyDown(EKeys::RightShift));
+        bQueue = RTSInputState::IsShiftDown(Controller);
     }
     const bool bHasTarget = TargetEntity.IsSet();
     bool bAccepted = false;
