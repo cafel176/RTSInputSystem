@@ -6,7 +6,9 @@
 #include "Sound/SoundBase.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
-#include "Misc/ConfigCacheIni.h"
+#include "Engine/ObjectLibrary.h"
+#include "RTSAutomationFixtures.h"
+#include "UObject/StrongObjectPtr.h"
 #endif
 
 USoundBase* URTSInputPanelSettings::ResolveCommandVoice(FName AnnouncerId, FGameplayTag CommandTag) const
@@ -32,10 +34,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRTSCommandVoiceConfigurationTest,
 
 bool FRTSCommandVoiceConfigurationTest::RunTest(const FString& Parameters)
 {
-	URTSInputPanelSettings* Settings = GetMutableDefault<URTSInputPanelSettings>();
-	FString ReloadedIni;
-	FConfigCacheIni::LoadGlobalIniFile(ReloadedIni, TEXT("RTSInputSystem"), nullptr, true);
-	Settings->ReloadConfig();
+	const URTSInputPanelSettings* Project = GetDefault<URTSInputPanelSettings>();
+	const URTSInputPanelSettings* Settings = Project;
 	const FName Speakers[] = {TEXT("Unit.Default.Test"), TEXT("Unit.China.Test"), TEXT("Unit.Germany.Test"),
 		TEXT("Unit.Japan.Test"), TEXT("Structure.Japan.Test"), TEXT("Unit.Britain.Test"), TEXT("Unit.UnitedStates.Test"),
 		TEXT("Unit.France.Test"), TEXT("Unit.Italy.Test"), TEXT("Unit.Soviet.Test"), TEXT("Unit.Korea.Test"),
@@ -45,6 +45,51 @@ bool FRTSCommandVoiceConfigurationTest::RunTest(const FString& Parameters)
 	const TCHAR* Commands[] = {TEXT("RTS.Command.Attack"), TEXT("RTS.Command.Hold"), TEXT("RTS.Command.Patrol"),
 		TEXT("RTS.Command.Move"), TEXT("RTS.Command.Stop")};
 	const TCHAR* Clips[] = {TEXT("01_attack"), TEXT("02_defend"), TEXT("03_patrol"), TEXT("04_move"), TEXT("05_stop")};
+	// MASSSIM ships the voice pack but leaves announcer bindings optional.
+	// Exercise the lookup on a transient profile without reloading or editing the project defaults.
+	TStrongObjectPtr<URTSInputPanelSettings> Fixture;
+	if (RTSAutomationFixtures::IsMassSim())
+	{
+		for (const auto& Binding : Project->CommandVoiceClips)
+		{
+			TestNotNull(Binding.Key.ToString(), Binding.Value.LoadSynchronous());
+		}
+		Fixture.Reset(NewObject<URTSInputPanelSettings>(GetTransientPackage(), NAME_None, RF_Transient));
+		Fixture->CommandVoiceClips.Reset();
+		Settings = Fixture.Get();
+		TStrongObjectPtr<UObjectLibrary> Library(UObjectLibrary::CreateLibrary(USoundBase::StaticClass(), false, false));
+		Library->LoadAssetsFromPath(TEXT("/RTSInputSystem/Feedback/Voices/Assets"));
+		TArray<USoundBase*> Pack;
+		Library->GetObjects(Pack);
+		for (int32 Speaker = 0; Speaker < UE_ARRAY_COUNT(Speakers); ++Speaker)
+		{
+			FString Prefix = Speakers[Speaker].ToString();
+			Prefix.RemoveFromEnd(TEXT(".Test"));
+			for (int32 Command = 0; Command < UE_ARRAY_COUNT(Commands); ++Command)
+			{
+				const FString Path = FString::Printf(TEXT("/Assets/%s/%s-"), Languages[Speaker], Clips[Command]);
+				USoundBase* const* Clip = Pack.FindByPredicate([&Path](USoundBase* Sound)
+				{
+					return Sound->GetPathName().Contains(Path);
+				});
+				if (!TestNotNull(Path, Clip)) return false;
+				Fixture->CommandVoiceClips.Add(FName(*(Prefix + TEXT(".") + Commands[Command])), TSoftObjectPtr<USoundBase>(*Clip));
+			}
+		}
+
+		const FGameplayTag Attack = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Attack"));
+		const FName Unknown(TEXT("Unknown.Test"));
+		TestNull(TEXT("Unassigned command is silent"), Settings->ResolveCommandVoice(Unknown, Attack));
+		USoundBase* Default = Settings->ResolveCommandVoice(Speakers[0], Attack);
+		USoundBase* Override = Settings->ResolveCommandVoice(Speakers[2], Attack);
+		if (!TestNotNull(TEXT("Default voice"), Default) || !TestNotNull(TEXT("Override voice"), Override)) return false;
+		Fixture->CommandVoiceClips.Add(Attack.GetTagName(), TSoftObjectPtr<USoundBase>(Default));
+		TestTrue(TEXT("Unknown speaker uses the bare command"), Settings->ResolveCommandVoice(Unknown, Attack) == Default);
+		Fixture->CommandVoiceClips.Add(TEXT("Unit.Default.Test.RTS.Command.Attack"), TSoftObjectPtr<USoundBase>(Override));
+		TestTrue(TEXT("Specific voice wins over its parent"), Settings->ResolveCommandVoice(Speakers[0], Attack) == Override);
+		Fixture->CommandVoiceClips.Remove(TEXT("Unit.Default.Test.RTS.Command.Attack"));
+	}
+
 	for (int32 Speaker = 0; Speaker < UE_ARRAY_COUNT(Speakers); ++Speaker)
 	{
 		TSet<USoundBase*> Responses;
@@ -59,9 +104,12 @@ bool FRTSCommandVoiceConfigurationTest::RunTest(const FString& Parameters)
 		}
 		TestEqual(TEXT("Five orders have five distinct responses"), Responses.Num(), 5);
 	}
-	for (const FRTSMassUnitTypeProtocol& Protocol : Settings->MassUnitTypeProtocols)
-		if (!TestNotNull(TEXT("Unit has its generic confirmation voice"), Protocol.ConfirmationSound.LoadSynchronous())) return false;
-	return true;
+	for (const FRTSMassUnitTypeProtocol& Protocol : Project->MassUnitTypeProtocols)
+	{
+		if (Fixture.IsValid() && Protocol.ConfirmationSound.IsNull()) continue;
+		TestNotNull(Protocol.TypeKey + TEXT(" confirmation voice"), Protocol.ConfirmationSound.LoadSynchronous());
+	}
+	return !HasAnyErrors();
 }
 #endif
 

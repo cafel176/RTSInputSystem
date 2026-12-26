@@ -13,7 +13,10 @@
 #include "Fragments/Scatter.h"
 #include "Fragments/Move.h"
 #include "Fragments/Transform.h"
-#include "Tasks/MassBattleBPTaskAgentsChaseAttack.h"
+#include "Fragments/Reinforce.h"
+#include "Subsystems/MassBattleNetworkSubsystem.h"
+#include "Subsystems/MassBattleSubsystem.h"
+#include "RTSOrderEligibility.h"
 #include "RTSInputPanelSettings.h"
 #include "RTSCommandSubsystem.h"
 #include "RTSInputState.h"
@@ -23,6 +26,23 @@
 #endif
 
 uint32 URTSCommandParamPicker::PreviewBatchIdCounter = 0;
+
+namespace
+{
+	void RecordPickerCommand(UWorld* World, UMassAPISubsystem& Mass, const FEntityHandle& Agent)
+	{
+#if __has_include("Fragments/Communication.h")
+		if (const auto* Battle = UMassBattleSubsystem::GetPtr(World))
+		{
+			if (auto* Radio = Mass.GetFragmentPtr<FCommunication>(Agent))
+			{
+				Radio->RecordCommand(static_cast<float>(Battle->GetSimulationTime()));
+			}
+		}
+#endif
+	}
+}
+
 
 
 /** 拖动阈值：超过该屏幕像素距离视为拖拽定范围。 */
@@ -58,7 +78,7 @@ void URTSCommandParamPicker::TickComponent(
 		}
 	}
 	m_LastCheckTime += DeltaTime;
-	if (m_LastCheckTime > 1)
+	if (bPicking && m_LastCheckTime > 1)
 	{
 		m_LastCheckTime = 0;
 		if (GetSelectedEntities().IsEmpty())
@@ -98,15 +118,39 @@ bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 		return false;
 	}
 
-	bPicking = true;
+	// Radius and autonomous support are fragment edits, not location commands.
+	// A network client must never apply these edits outside command execution.
+	if ((CommandType == EBehaviorState::Patrol || CommandType == EBehaviorState::Scatter
+		|| CommandType == EBehaviorState::Reinforce) && UMassBattleNetworkSubsystem::IsOffLockstep(this)) return false;
 
-	// 有专属拾取流程的指令初始化各自的状态。
+	if (CommandType == EBehaviorState::Idle || CommandType == EBehaviorState::Reinforce)
+	{
+		// Neither action needs a cursor target. Clear the previous gesture, including all waypoints.
+		if (bPicking) EndPick(false);
+		if (CommandType == EBehaviorState::Idle) return IssueStopToSelection() > 0;
+
+		UWorld* World = GetWorld();
+		UMassAPISubsystem* Mass = World ? UMassAPISubsystem::GetPtr(World) : nullptr;
+		if (!Mass) return false;
+		TArray<FEntityHandle> Accepted;
+		for (const FEntityHandle& Agent : GetSelectedEntities())
+		{
+			if (!CanReceiveRTSOrder(*Mass, Agent)) continue;
+			const FReinforce* Config = Mass->GetFragmentPtr<FReinforce>(Agent);
+			if (Config && Config->bEnable && Mass->HasFragment<FReinforcing>(Agent)
+				&& UMassBattleFuncLib::SwitchAgentBehavior(World, Agent, EBehaviorState::Reinforce))
+			{
+				Accepted.Add(Agent);
+				RecordPickerCommand(World, *Mass, Agent);
+			}
+		}
+		if (!Accepted.IsEmpty()) URTSCommandSubsystem::ClearQueuedLocationCommands_S(this, Accepted);
+		return !Accepted.IsEmpty();
+	}
+
+	bPicking = true;
 	switch (CommandType)
 	{
-	case EBehaviorState::Idle:
-		bPicking = false;
-		IssueStopToSelection();
-		break;
 	case EBehaviorState::Patrol:
 		PatrolPick.Reset();
 		break;
@@ -119,14 +163,12 @@ bool URTSCommandParamPicker::BeginPick(EBehaviorState CommandType)
 		// 任务在进入攻击范围后由行为处理器自动切入 Attack 状态。
 		ChasePick.Reset();
 		break;
-	case EBehaviorState::Reinforce:
-		break;
 	case EBehaviorState::Move:
 	case EBehaviorState::MoveAttack:
 		// 队列模式使用另一套多次拾取 + 双击下发的逻辑。
 		if (bQueueEnabled)
 		{
-			if (CommandType != EBehaviorState::Move && CommandType != EBehaviorState::MoveAttack)
+			if (PickingCommandType != EBehaviorState::Move && PickingCommandType != EBehaviorState::MoveAttack)
 			{
 				MoveQueuePick.Reset();		//队列模式允许在移动和移动攻击之间切换
 			}
@@ -202,6 +244,7 @@ bool URTSCommandParamPicker::SetQueueEnabled(bool bEnabled)
 	if (!bQueueEnabled)
 	{
 		bLoopEnabled = false;
+		MoveQueuePick.Reset();
 	}
 	return bQueueEnabled;
 }
@@ -226,18 +269,6 @@ bool URTSCommandParamPicker::StartPickingScatter()  { return BeginPick(EBehavior
 bool URTSCommandParamPicker::StartPickingMove()     { return BeginPick(EBehaviorState::Move); }
 bool URTSCommandParamPicker::StartPickingMoveAttack(){ return BeginPick(EBehaviorState::MoveAttack); }
 bool URTSCommandParamPicker::StartPickingStop() { return BeginPick(EBehaviorState::Idle); }
-//{
-//	//if (!BeginPick(EBehaviorState::Idle))
-//	//{
-//	//	return false;
-//	//}
-//	bPicking = true;
-//	// 停止指令无需额外参数：开始拾取即对选中实体下发并立即完成，不留拾取态
-//	// （之前的实现只进入拾取，Idle 没有输入分支，会一直挂在拾取态）。
-//	IssueStopToSelection();
-//	EndPick(true);
-//	return true;
-//}
 
 //——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————//
 // 光标查询与选中实体
@@ -287,6 +318,11 @@ TArray<FEntityHandle> URTSCommandParamPicker::GetSelectedEntities() const
 		? LocalPlayer->GetSubsystem<URTSSelectionSubsystem>()
 		: nullptr)
 	{
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+		const URTSInputRouter* Router = PC->FindComponentByClass<URTSInputRouter>();
+		if (Router && Router->UsesExternalInputSetup()
+			&& !UMassBattleGlobalVarFunctionLibrary::GetCanAcceptOrder(this)) return {};
+#endif
 		return Selection->GetControllableSelectedEntities();
 	}
 	return {};
@@ -583,29 +619,35 @@ int32 URTSCommandParamPicker::IssuePatrolToSelection(const FVector& Center, floa
 	// 巡逻范围 X=最小值 Y=最大值；拾取只给一个半径，两点都取它。
 	const FVector2f PatrolRange(FMath::Max(1.0f, Radius), FMath::Max(1.0f, Radius));
 
-	int32 IssuedCount = 0;
+	if (UMassBattleNetworkSubsystem::IsOffLockstep(World)) return 0;
+	TArray<FEntityHandle> Accepted;
 	for (const FEntityHandle& Agent : Agents)
 	{
-		if (FPatrol* Patrol = Mass->GetFragmentPtr<FPatrol>(Agent))
+		if (!CanReceiveRTSOrder(*Mass, Agent)) continue;
+		FPatrol* Patrol = Mass->GetFragmentPtr<FPatrol>(Agent);
+		const FMove* Move = Mass->GetFragmentPtr<FMove>(Agent);
+		// 1.20 can omit the patrol pair entirely. An unsupported switch falls back to Idle.
+		if (!Patrol || !Patrol->bEnable || !Move || !Move->bEnable || !Mass->HasFragment<FPatrolling>(Agent)) continue;
+		const FPatrol Previous = *Patrol;
+		Patrol->OriginMode = EPatrolOriginMode::Custom;
+		Patrol->Origin = Center;
+		Patrol->PatrolRange = PatrolRange;
+		if (!UMassBattleFuncLib::SwitchAgentBehavior(World, Agent, EBehaviorState::Patrol))
 		{
-			Patrol->OriginMode = EPatrolOriginMode::Custom;
-			Patrol->Origin = Center;
-			Patrol->PatrolRange = PatrolRange;
+			if (FPatrol* Restored = Mass->GetFragmentPtr<FPatrol>(Agent)) *Restored = Previous;
+			continue;
 		}
-		if (FBehavior* behavior = Mass->GetFragmentPtr<FBehavior>(Agent))
+		if (FBehavior* Behavior = Mass->GetFragmentPtr<FBehavior>(Agent))
 		{
-			behavior->OnPatrolRoundEnd = EBehaviorChoice::Patrol;
-			behavior->OnLostTarget = EBehaviorChoice::Patrol;
-			behavior->OnReturnFinish = EBehaviorChoice::Patrol;
+			Behavior->OnPatrolRoundEnd = EBehaviorChoice::Patrol;
+			Behavior->OnLostTarget = EBehaviorChoice::Patrol;
+			Behavior->OnReturnFinish = EBehaviorChoice::Patrol;
 		}
-		// 先写配置再切行为：SwitchAgentBehavior 只负责激活 Patrol 态，
-		// 行为处理器随后按 Custom 圆心与范围选点。
-		if (UMassBattleFuncLib::SwitchAgentBehavior(World, Agent, EBehaviorState::Patrol))
-		{
-			++IssuedCount;
-		}
+		Accepted.Add(Agent);
+		RecordPickerCommand(World, *Mass, Agent);
 	}
-
+	if (!Accepted.IsEmpty()) URTSCommandSubsystem::ClearQueuedLocationCommands_S(this, Accepted);
+	const int32 IssuedCount = Accepted.Num();
 	UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Patrol issued to %d/%d units (center %s, radius %.1f)."),
 		IssuedCount, Agents.Num(), *Center.ToString(), Radius);
 	return IssuedCount;
@@ -725,23 +767,31 @@ int32 URTSCommandParamPicker::IssueScatterToSelection(const FVector& Center, flo
 	// 只放大不缩小（半径变大后老的 MaxScatterTime 会把半路单位强制切回 Idle）。
 	// 配置写入不依赖行为状态，先写后下发均可；散开到位 / 超时后行为层自动回 Idle。
 	const float ScatterRadius = FMath::Max(1.0f, Radius);
+	if (UMassBattleNetworkSubsystem::IsOffLockstep(World)) return 0;
+	TArray<FEntityHandle> Eligible;
 	for (const FEntityHandle& Agent : Agents)
 	{
-		if (FScatter* Scatter = Mass->GetFragmentPtr<FScatter>(Agent))
+		if (!CanReceiveRTSOrder(*Mass, Agent)) continue;
+		const FScatter* Scatter = Mass->GetFragmentPtr<FScatter>(Agent);
+		const FMove* Move = Mass->GetFragmentPtr<FMove>(Agent);
+		if (Scatter && Scatter->bEnable && Move && Move->bEnable && Mass->HasFragment<FScattering>(Agent))
 		{
-			Scatter->ScatterRadius = ScatterRadius;
-			const FLocating* Locating = Mass->GetFragmentPtr<FLocating>(Agent);
-			const FMove* Move = Mass->GetFragmentPtr<FMove>(Agent);
-			if (Move)
-			{
-				const float Distance = Locating ? FVector::Dist(Locating->Location, Center) : ScatterRadius;
-				const float Speed = FMath::Max(1.0f, Move->XY.MoveSpeed);
-				Scatter->MaxScatterTime = FMath::Max(Scatter->MaxScatterTime, (Distance + ScatterRadius) / Speed * 2.0f);
-			}
+			Eligible.Add(Agent);
 		}
 	}
-	const int32 Switched = UMassBattleFuncLib::ScatterAgentsAround(World, Agents, Center);
 
+	const int32 Switched = UMassBattleFuncLib::ScatterAgentsAround(World, Eligible, Center);
+	if (Switched == 0) return 0;
+	for (const FEntityHandle& Agent : Eligible)
+	{
+		if (!Mass->HasFlag(Agent, static_cast<EEntityFlags>(EBattleFlags::Scattering))) continue;
+		FScatter& Scatter = Mass->GetFragmentRef<FScatter>(Agent);
+		Scatter.ScatterRadius = ScatterRadius;
+		const FLocating* Locating = Mass->GetFragmentPtr<FLocating>(Agent);
+		const float Distance = Locating ? FVector::Dist(Locating->Location, Center) : ScatterRadius;
+		const float Speed = FMath::Max(1.0f, Mass->GetFragmentRef<FMove>(Agent).XY.MoveSpeed);
+		Scatter.MaxScatterTime = FMath::Max(Scatter.MaxScatterTime, (Distance + ScatterRadius) / Speed * 2.0f);
+	}
 	UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Scatter issued to %d/%d units (center %s, picked radius %.1f)."),
 		Switched, Agents.Num(), *Center.ToString(), Radius);
 	return Switched;
@@ -769,39 +819,8 @@ int32 URTSCommandParamPicker::IssueStopToSelection()
 	// 与 RL 命令层的 Stop 语义保持一致（MassBattleAgentFuncLib::ExecuteRlCommand 的 Stop 分支）：
 	// StopAgentsAllMovement 清速度/旗标/任务占用并停所有移动，再把 FMoving.Goal 钉到当前位置，
 	// 避免启用了 FReturn 的单位被残留目标拉回"停止无效、继续走完旧目标"的状态。
-	UMassBattleFuncLib::StopAgentsAllMovement(World, Agents);
-	UMassAPISubsystem* Mass = UMassAPISubsystem::GetPtr(World);
-	if (!Mass)
-	{
-		return 0;
-	}
-
-	int32 StoppedCount = 0;
-	for (const FEntityHandle& Agent : Agents)
-	{
-		if (!Mass->IsValid(Agent))
-		{
-			continue;
-		}
-
-		// 切回 Idle：显式切 Idle 同时会解除强制目标（SwitchAgentBehavior 内处理），
-		// 否则下一帧索敌把单位重新切回 Chase/Attack，表现为停不下来。
-		if (UMassBattleFuncLib::SwitchAgentBehavior(World, Agent, EBehaviorState::Idle))
-		{
-			++StoppedCount;
-		}
-
-		if (FMoving* Moving = Mass->GetFragmentPtr<FMoving>(Agent))
-		{
-			if (const FLocating* Locating = Mass->GetFragmentPtr<FLocating>(Agent))
-			{
-				Moving->Goal = Locating->Location;
-			}
-			Moving->bMovingToGoal = false;
-			Moving->MoveState = EMoveState::None;
-		}
-	}
-
+	const auto Stop = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Stop"), false);
+	const int32 StoppedCount = URTSCommandSubsystem::IssueCommandForEntities(this, Stop, Agents) ? Agents.Num() : 0;
 	UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Stop issued to %d/%d units."), StoppedCount, Agents.Num());
 	return StoppedCount;
 }
@@ -921,38 +940,9 @@ int32 URTSCommandParamPicker::IssueChaseToSelection(const FEntityHandle& Target)
 		return 0;
 	}
 
-	FMBMoveFailCondition FailConditions;
-	FailConditions.StuckVelocityThreshold = 100.0f;
-	FailConditions.StuckTimeLimit = 6.0f;
-
-	// 追击任务自带可视化（含 Agent-目标连线），拾取预览无需重复绘制目标连线。
-	FAgentTaskVisualizationConfig Viz;
-#if WITH_RTS_MASS_BATTLE_SYSTEM
-	Viz.bEnabled = UMassBattleGlobalVarFunctionLibrary::GetEnableRlVisualization(this);
-#else
-	Viz.bEnabled = false;
-#endif
-	Viz.bDrawAgentMarker = false;
-	Viz.bDrawConnection = true;
-	Viz.bDrawGoalMarker = true;
-	Viz.Color = FColor::Red;
-	Viz.Duration = 1.f;
-	Viz.LineThickness = 0.f;
-	Viz.GoalMarkerRadius = 200.f;
-
-	int32 IssuedCount = Attackers.Num();
-	if (UMassBattleBPTaskAgentsChaseAttack* ChaseTask =
-		UMassBattleBPTaskAgentsChaseAttack::AgentsChaseAttack(
-			this,
-			Attackers,
-			Target,
-			/*BehaviorsCanInterrupt=*/false,
-			FailConditions,
-			Viz))
-	{
-		ChaseTask->Activate();
-	}
-
+	const auto Attack = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Attack"), false);
+	const int32 IssuedCount = URTSCommandSubsystem::IssueCommandForEntities(this, Attack, Attackers, nullptr, Target)
+		? Attackers.Num() : 0;
 	UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] %hs issued to %d units targeting entity %d/%d."),
 		PickingCommandType == EBehaviorState::Attack ? "Attack" : "Chase",
 		IssuedCount, Target.Index, Target.Serial);
@@ -1279,7 +1269,6 @@ int32 URTSCommandParamPicker::IssueMoveQueueToSelection(const TArray<FMoveQueueT
 		UE_LOG(LogTemp, Log, TEXT("[RTSCommandParamPicker] Move queue issued with empty selection; nothing to do."));
 		return 0;
 	}
-	URTSCommandSubsystem::ClearQueuedLocationCommands_S(this,Agents);
 
 	const APlayerController* PC = Cast<APlayerController>(GetOwner());
 	const ULocalPlayer* LocalPlayer = PC ? PC->GetLocalPlayer() : nullptr;
@@ -1302,11 +1291,12 @@ int32 URTSCommandParamPicker::IssueMoveQueueToSelection(const TArray<FMoveQueueT
 	const float PitchScale = FormationSettings
 		? FMath::Max(FormationSettings->MoveFormationSlotPitchScale, 1.f)
 		: 1.5f;
-	// 队列语义：点位按拾取顺序入队，队列参数固定为 true；不按实体随机偏移目标点。
+	if (!Mass) return 0;
 	int32 IssuedCount = 0;
-	int32 index = 0;
 	for (const FEntityHandle& Agent : Agents)
 	{
+		if (!CanReceiveRTSOrder(*Mass, Agent)) continue;
+		bool bFirst = true;
 		for (const FMoveQueueTargetPoint& Point : Points)
 		{
 			CommandTag = FGameplayTag::RequestGameplayTag(
@@ -1314,7 +1304,6 @@ int32 URTSCommandParamPicker::IssueMoveQueueToSelection(const TArray<FMoveQueueT
 				? FName(TEXT("RTS.Command.Attack"))
 				: FName(TEXT("RTS.Command.Move")),
 				/*ErrorIfNotFound=*/false);
-			index++;
 			if (!CommandTag.IsValid())
 			{
 				return 0;
@@ -1350,9 +1339,15 @@ int32 URTSCommandParamPicker::IssueMoveQueueToSelection(const TArray<FMoveQueueT
 				FEntityHandle(),
 				/*bQueue=*/true,
 				ERTSMoveNavigationScale::Auto,{}, false, 0.0f, nullptr,
-				bAbsolutePos, bLoopEnabled))
+				bAbsolutePos, bLoopEnabled, bFirst))
 			{
-				++IssuedCount;
+				if (bFirst) ++IssuedCount;
+				bFirst = false;
+			}
+			else if (bFirst)
+			{
+				// A rejected first point must leave the previous route intact.
+				break;
 			}
 		}
 	}

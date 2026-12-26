@@ -55,6 +55,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Commands/RTSCityCommands.h"
+#include "RTSAutomationFixtures.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
 #endif
@@ -392,7 +393,7 @@ namespace
 			GetOrCreateBuildPlacementModel(PreviewActor))
 		{
 			Model->SetStaticMesh(PreviewMesh);
-			FTransform PreviewTransform = Renderer->Offset;
+			FTransform PreviewTransform(Renderer->Offset);
 			PreviewTransform.SetTranslation(PreviewTransform.GetTranslation() * PreviewUnit->Scaling.Scale);
 			PreviewTransform.SetScale3D(PreviewTransform.GetScale3D() * PreviewUnit->Scaling.Scale);
 			Model->SetRelativeTransform(PreviewTransform);
@@ -1342,7 +1343,7 @@ void URTSSelector::UnregisterControlGroupHotkeys()
 
 void URTSSelector::HandleControlGroupHotkey(int32 GroupIndex)
 {
-	if (!PlayerController || !PlayerController->GetLocalPlayer())
+	if (!PlayerController || !PlayerController->GetLocalPlayer() || IsCameraLockedToEntity())
 	{
 		return;
 	}
@@ -1964,7 +1965,7 @@ bool URTSSelector::ResolveSmartCommandHit(
 void URTSSelector::OnIssueCommand(const FInputActionValue& Value)
 {
 	(void)Value;
-	if (!PlayerController || RTSInputState::IsMouseOverUI(PlayerController))
+	if (!PlayerController || IsCameraLockedToEntity() || RTSInputState::IsMouseOverUI(PlayerController))
 	{
 		return;
 	}
@@ -3617,6 +3618,39 @@ bool FRTSBuildingPlacementPreviewTest::RunTest(const FString& Parameters)
 	Host->SetRootComponent(Root);
 	Root->RegisterComponentWithWorld(World);
 
+	auto CheckPreview = [this, Host](UMassBattleAgentConfigDataAsset* Unit, const FString& Label)
+	{
+		const TSubclassOf<AMassBattleAgentRenderer> RendererClass = Unit->Visualize.RendererClass.LoadSynchronous();
+		if (!TestNotNull(*FString::Printf(TEXT("%s renderer"), *Label), RendererClass.Get()))
+			return;
+		const AMassBattleAgentRenderer* Renderer = RendererClass->GetDefaultObject<AMassBattleAgentRenderer>();
+		UStaticMesh* const Mesh = Renderer->AgentMesh;
+		if (!TestNotNull(Label + TEXT(" source mesh"), Mesh)) return;
+		ConfigureBuildPlacementModel(Host, Unit);
+		URTSBuildPlacementWireframeComponent* Model = FindBuildPlacementModel(Host);
+		if (!TestNotNull(*FString::Printf(TEXT("%s preview model"), *Label), Model))
+			return;
+		TestTrue(*FString::Printf(TEXT("%s finished unit mesh"), *Label),
+			Model->GetStaticMesh() == Mesh);
+		FTransform Expected(Renderer->Offset);
+		Expected.SetTranslation(Expected.GetTranslation() * Unit->Scaling.Scale);
+		Expected.SetScale3D(Expected.GetScale3D() * Unit->Scaling.Scale);
+		FRTSHashGridSelectionResult Result;
+		Result.WorldLocation = FVector(16.0, 32.0, 0.0);
+		Result.bIsValidPlacement = true;
+		UpdateBuildPlacementModel(Host, Result, nullptr);
+		TestTrue(*FString::Printf(TEXT("%s transform after cursor movement"), *Label),
+			Model->GetRelativeTransform().Equals(Expected));
+		TestTrue(*FString::Printf(TEXT("%s placement point with authored offset"), *Label),
+			Model->GetComponentLocation().Equals(Result.WorldLocation + Expected.GetTranslation()));
+		TestTrue(Label + TEXT(" preview visible"), Model->GetVisibleFlag());
+		ConfigureBuildPlacementModel(Host, nullptr);
+		UpdateBuildPlacementModel(Host, Result, nullptr);
+		TestNull(Label + TEXT(" stale mesh cleared"), Model->GetStaticMesh());
+		TestFalse(Label + TEXT(" cleared preview remains hidden"), Model->GetVisibleFlag());
+	};
+
+	const bool bMassSim = RTSAutomationFixtures::IsMassSim();
 	const URTSCommandButton* Buttons[] = {
 		GetDefault<URTSCmd_BuildGarrisonBunker>(),
 		GetDefault<URTSCmd_BuildMachineGunBunker>(),
@@ -3628,33 +3662,34 @@ bool FRTSBuildingPlacementPreviewTest::RunTest(const FString& Parameters)
 		const FString Label = Button->DisplayName.ToString();
 		TestEqual(*FString::Printf(TEXT("%s footprint"), *Label),
 			Button->PlacementFootprintCells, FIntPoint(Index + 1, Index + 1));
+		TestFalse(Label + TEXT(" has a preview reference"), Button->PlacementPreviewUnit.IsNull());
+		if (bMassSim) continue;
 		UMassBattleAgentConfigDataAsset* Unit = Button->PlacementPreviewUnit.LoadSynchronous();
 		if (!TestNotNull(*FString::Printf(TEXT("%s unit configuration"), *Label), Unit))
 			continue;
 		TestTrue(*FString::Printf(TEXT("%s physical width"), *Label),
 			FMath::IsNearlyEqual(2.0f * Unit->Collider.Radius * Unit->Scaling.Scale,
 				16.0f * (Index + 1), 0.01f));
-		const TSubclassOf<AMassBattleAgentRenderer> RendererClass = Unit->Visualize.RendererClass.LoadSynchronous();
-		if (!TestNotNull(*FString::Printf(TEXT("%s renderer"), *Label), RendererClass.Get()))
-			continue;
-		const AMassBattleAgentRenderer* Renderer = RendererClass->GetDefaultObject<AMassBattleAgentRenderer>();
-		ConfigureBuildPlacementModel(Host, Unit);
-		URTSBuildPlacementWireframeComponent* Model = FindBuildPlacementModel(Host);
-		if (!TestNotNull(*FString::Printf(TEXT("%s preview model"), *Label), Model))
-			continue;
-		TestTrue(*FString::Printf(TEXT("%s finished unit mesh"), *Label),
-			Model->GetStaticMesh() == Renderer->AgentMesh);
-		FTransform Expected = Renderer->Offset;
-		Expected.SetTranslation(Expected.GetTranslation() * Unit->Scaling.Scale);
-		Expected.SetScale3D(Expected.GetScale3D() * Unit->Scaling.Scale);
-		FRTSHashGridSelectionResult Result;
-		Result.WorldLocation = FVector(16.0, 32.0, 0.0);
-		Result.bIsValidPlacement = true;
-		UpdateBuildPlacementModel(Host, Result, nullptr);
-		TestTrue(*FString::Printf(TEXT("%s transform after cursor movement"), *Label),
-			Model->GetRelativeTransform().Equals(Expected));
-		TestTrue(*FString::Printf(TEXT("%s placement point with authored offset"), *Label),
-			Model->GetComponentLocation().Equals(Result.WorldLocation + Expected.GetTranslation()));
+		CheckPreview(Unit, Label);
+	}
+
+	// MASSSIM uses stationary emplacements instead of the RTS project's bunker assets.
+	if (bMassSim)
+	{
+		const auto& Protocols = GetDefault<URTSInputPanelSettings>()->MassUnitTypeProtocols;
+		const FString Types[] = {TEXT("Mass.MASSSIM.P0_CIWS"), TEXT("Mass.MASSSIM.P0_Net")};
+		for (const FString& Type : Types)
+		{
+			const auto* Card = Protocols.FindByPredicate([&Type](const FRTSMassUnitTypeProtocol& Protocol)
+			{
+				return Protocol.TypeKey == Type;
+			});
+			if (!TestNotNull(Type + TEXT(" placement protocol"), Card)) continue;
+			auto* Unit = LoadObject<UMassBattleAgentConfigDataAsset>(nullptr, *Card->UnitAssetPath);
+			if (!TestNotNull(Type + TEXT(" placement configuration"), Unit)) continue;
+			TestFalse(Type + TEXT(" is stationary"), Unit->Move.bEnable);
+			CheckPreview(Unit, Type);
+		}
 	}
 	return !HasAnyErrors();
 }

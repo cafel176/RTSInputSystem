@@ -12,10 +12,9 @@
 #include "FuncLibs/MassBattleFormationAlgorithms.h"
 #include "Components/MassBattleAgentComponent.h"
 #include "Fragments/Attack.h"
-#if __has_include("Fragments/Communication.h")
-#include "Fragments/Communication.h"
-#endif
+#include "RTSOrderEligibility.h"
 #include "Fragments/Move.h"
+#include "Fragments/Trace.h"
 #include "Fragments/Select.h"
 #include "Fragments/SubType.h"
 #include "Fragments/Network.h"
@@ -30,6 +29,7 @@
 #include "RTSSelectionSubsystem.h"
 #if WITH_RTS_MASS_BATTLE_SYSTEM
 #include "MassBattleSystemFuncLib.h"
+#include "Commands/RTSCommandParamPicker.h"
 #include "VarSystem/MassBattleGlobalVarFunctionLibrary.h"
 #endif
 
@@ -50,7 +50,23 @@ namespace
 	constexpr int32 OrderQueued = 1;
 	constexpr int32 OrderAbsoluteZ = 2;
 	constexpr int32 OrderLoop = 4;
-	constexpr int32 OrderFlagsMask = OrderQueued | OrderAbsoluteZ | OrderLoop;
+	constexpr int32 OrderReplaceQueue = 8;
+	constexpr int32 OrderFlagsMask = OrderQueued | OrderAbsoluteZ | OrderLoop | OrderReplaceQueue;
+
+	int32 EncodeOrderFlags(bool bQueue, bool bAbsolutePos, bool bLoop, bool bReplaceQueue)
+	{
+		return (bQueue ? OrderQueued : 0)
+			| (bAbsolutePos ? OrderAbsoluteZ : 0)
+			| (bQueue && bLoop ? OrderLoop : 0)
+			| (bQueue && bReplaceQueue ? OrderReplaceQueue : 0);
+	}
+
+	bool ValidateOrderFlags(int32 Flags, bool bHasPosition)
+	{
+		if ((Flags & ~OrderFlagsMask) != 0) return false;
+		if ((Flags & (OrderLoop | OrderReplaceQueue)) != 0 && (Flags & OrderQueued) == 0) return false;
+		return bHasPosition || (Flags & (OrderAbsoluteZ | OrderLoop | OrderReplaceQueue)) == 0;
+	}
 
 	template <typename TNetwork>
 	bool CanExecuteRTSOrder(const TNetwork& Network)
@@ -62,20 +78,6 @@ namespace
 			return Network.IsInLevelInitialization();
 		}
 		return false;
-	}
-
-	bool CanReceiveRTSOrder(UMassAPISubsystem& Mass, const FEntityHandle& Entity)
-	{
-		if (!Mass.IsValid(Entity)) return false;
-#if __has_include("Fragments/Communication.h")
-		const FCommunicationConfig* Config = Mass.GetFragmentPtr<FCommunicationConfig>(Entity);
-		if (Config && Config->bEnable)
-		{
-			const FCommunication* Communication = Mass.GetFragmentPtr<FCommunication>(Entity);
-			return Communication && Communication->bConnected;
-		}
-#endif
-		return true;
 	}
 
 #if WITH_RTS_MASS_BATTLE_SYSTEM
@@ -199,7 +201,7 @@ bool URTSCommandSubsystem::IsRTSLockstepCommand(FName Tag)
 bool URTSCommandSubsystem::SubmitLockstepCommand(FGameplayTag Tag,
     const TArray<FEntityHandle>& Entities, const FVector* Location,
     FEntityHandle Target, bool bQueue, ERTSMoveNavigationScale Scale,
-    bool bAbsolutePos, bool bLoop)
+    bool bAbsolutePos, bool bLoop, bool bReplaceQueue)
 {
     ULocalPlayer* LocalPlayer = GetLocalPlayer();
     APlayerController* Controller = LocalPlayer ? LocalPlayer->GetPlayerController(GetWorld()) : nullptr;
@@ -218,9 +220,7 @@ bool URTSCommandSubsystem::SubmitLockstepCommand(FGameplayTag Tag,
     Ids.Sort();
     // 受令句柄 → 网络 UID 去重与排序 → 锁步载荷
     // 整数载荷依次记录版本、命令标志、导航尺度、目标 UID 与受令单位 UID。
-    const int32 OrderFlags = (bQueue ? OrderQueued : 0)
-        | (Location && bAbsolutePos ? OrderAbsoluteZ : 0)
-        | (Location && bQueue && bLoop ? OrderLoop : 0);
+    const int32 OrderFlags = EncodeOrderFlags(bQueue, Location && bAbsolutePos, Location && bLoop, bReplaceQueue);
     TArray<int32> Payload{1, OrderFlags, static_cast<int32>(Scale), TargetId};
     Payload.Append(Ids);
     TArray<float> Coordinates;
@@ -255,7 +255,7 @@ void URTSCommandSubsystem::ExecuteLockstepCommand(const FMassBattleNetCommand& C
     }
     if (Command.CommandTag != GetInputCommandTag() || Command.NamePayload.Num() != 1
         || Command.IntPayload.Num() < 5 || Command.IntPayload[0] != 1
-        || (Command.IntPayload[1] & ~OrderFlagsMask) != 0
+        || !ValidateOrderFlags(Command.IntPayload[1], Command.FloatPayload.Num() == 3)
         || Command.IntPayload[2] < static_cast<int32>(ERTSMoveNavigationScale::Auto)
         || Command.IntPayload[2] > static_cast<int32>(ERTSMoveNavigationScale::Strategic)
         || (Command.FloatPayload.Num() != 0 && Command.FloatPayload.Num() != 3)) return;
@@ -263,7 +263,7 @@ void URTSCommandSubsystem::ExecuteLockstepCommand(const FMassBattleNetCommand& C
     const bool bQueue = (OrderFlags & OrderQueued) != 0;
     const bool bAbsolutePos = (OrderFlags & OrderAbsoluteZ) != 0;
     const bool bLoop = (OrderFlags & OrderLoop) != 0;
-    if ((bLoop && !bQueue) || ((bAbsolutePos || bLoop) && Command.FloatPayload.IsEmpty())) return;
+    const bool bReplaceQueue = (OrderFlags & OrderReplaceQueue) != 0;
     const FGameplayTag Tag = GetCommandTag(Command.NamePayload[0]);
     if (Tag != GetCommandTag(MoveTagName) && Tag != GetCommandTag(AttackTagName)
         && Tag != GetCommandTag(StopTagName) && Tag != GetCommandTag(HoldTagName)
@@ -305,7 +305,7 @@ void URTSCommandSubsystem::ExecuteLockstepCommand(const FMassBattleNetCommand& C
         Command.ExecuteTick, *Tag.ToString(), Entities.Num());
     IssueCommandForEntities(this, Tag, Entities, Command.FloatPayload.Num() == 3 ? &Location : nullptr,
         Target, bQueue, static_cast<ERTSMoveNavigationScale>(Command.IntPayload[2]),
-        {}, false, 0.f, nullptr, bAbsolutePos, bLoop);
+        {}, false, 0.f, nullptr, bAbsolutePos, bLoop, bReplaceQueue);
 }
 
 TArray<URTSCommandSubsystem*> URTSCommandSubsystem::GetWorldCommandOwners(UObject* WorldContext)
@@ -502,10 +502,11 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	const TArray<FEntityHandle>& Entities, const FVector* Location, FEntityHandle Target,
 	bool bQueue, ERTSMoveNavigationScale NavigationScale,
 	const FRTSCommandTasksPrepared& TasksPrepared, bool bTargetBehaviorsCanInterrupt,
-	float AcceptanceRadiusOverride, bool* bNavigationRejected, bool bAbsolutePos, bool bLoop)
+	float AcceptanceRadiusOverride, bool* bNavigationRejected, bool bAbsolutePos, bool bLoop, bool bReplaceQueue)
 {
 	if (bNavigationRejected) *bNavigationRejected = false;
 	if (!WorldContext || !WorldContext->GetWorld() || !Tag.IsValid() || Entities.IsEmpty()
+		|| (bReplaceQueue && (!Location || !bQueue || Target.IsSet()))
 		|| (Location && Location->ContainsNaN()))
 	{
 		return false;
@@ -524,7 +525,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		{
 			return false;
 		}
-		return InputOwner->SubmitLockstepCommand(Tag, Entities, Location, Target, bQueue, NavigationScale, bAbsolutePos, bLoop);
+		return InputOwner->SubmitLockstepCommand(Tag, Entities, Location, Target, bQueue, NavigationScale, bAbsolutePos, bLoop, bReplaceQueue);
 	}
 
 	const FGameplayTag MoveTag = GetCommandTag(MoveTagName);
@@ -562,6 +563,7 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 		const FMove* Move = Mass->GetFragmentPtr<FMove>(Entity);
 		const bool bCanMove = Move && Move->bEnable;
 		if (Tag == MoveTag || Tag == PatrolTag) return bCanMove;
+		if (Tag == StopTag || Tag == HoldTag) return true;
 
 		const FAttack* Attack = Mass->GetFragmentPtr<FAttack>(Entity);
 		const bool bCanAttack = (Attack && Attack->bEnable)
@@ -605,6 +607,31 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	{
 		ClearReplacedOrders();
 		URTSAgentOrderState::Stop(WorldContext, CompatibleEntities);
+#if WITH_RTS_MASS_BATTLE_SYSTEM
+		if (Tag == StopTag && !FRTSMoveNavigationProviderRegistry::HasProvider(WorldContext))
+		{
+			for (const FEntityHandle& Agent : CompatibleEntities)
+			{
+				// A hard chase would otherwise rewrite the target on the next trace tick.
+				if (!UMassBattleFuncLib::SwitchAgentBehavior(WorldContext, Agent, EBehaviorState::Idle)) continue;
+				if (FTracing* Tracing = Mass->GetFragmentPtr<FTracing>(Agent))
+				{
+					Tracing->ActiveChaseAttackTaskID = 0;
+					Tracing->bChaseAttackInterruptible = false;
+					Tracing->LockedTarget.Reset();
+					Tracing->ClearTarget();
+					Mass->ClearFlag(Agent, static_cast<EEntityFlags>(EBattleFlags::BPTask_ChaseAttack));
+				}
+				if (FMoving* Moving = Mass->GetFragmentPtr<FMoving>(Agent))
+				{
+					if (const FLocating* Locating = Mass->GetFragmentPtr<FLocating>(Agent))
+					{
+						Moving->Goal = Locating->Location;
+					}
+				}
+			}
+		}
+#endif
 		return RecordAccepted(true);
 	}
 	if (Tag == AttackTag && bHasTarget)
@@ -630,40 +657,20 @@ bool URTSCommandSubsystem::IssueCommandForEntities(UObject* WorldContext, FGamep
 	if (bQueue)
 	{
 		if (!InputOwner || TasksPrepared) return false;
-		InputOwner->QueueLocationCommand(Tag, CompatibleEntities, *Location, Tag == AttackTag, NavigationScale, bAbsolutePos, bLoop);
-		return true;
+		return InputOwner->QueueLocationCommand(Tag, CompatibleEntities, *Location, Tag == AttackTag,
+			NavigationScale, bAbsolutePos, bLoop, bReplaceQueue);
 	}
 	return RecordAccepted(IssueMoveTo(WorldContext, CompatibleEntities, *Location,
 		Tag == AttackTag, NavigationScale, PrepareAcceptedTasks, AcceptanceRadiusOverride, bNavigationRejected, bAbsolutePos));
 }
 
-bool URTSCommandSubsystem::IsEntityMoving(const FEntityHandle& Entity) const
-{
-	const UWorld* World = GetWorld();
-	const UMassEntitySubsystem* MassSubsystem = World ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
-	if (!MassSubsystem)
-	{
-		return false;
-	}
-
-	const FMassEntityManager& EntityManager = MassSubsystem->GetEntityManager();
-	const FMassEntityHandle NativeEntity = Entity;
-	if (!EntityManager.IsEntityActive(NativeEntity))
-	{
-		return false;
-	}
-
-	const FMoving* Moving = EntityManager.GetFragmentDataPtr<FMoving>(NativeEntity);
-	return Moving && Moving->bMovingToGoal;
-}
-
-void URTSCommandSubsystem::QueueLocationCommand(
+bool URTSCommandSubsystem::QueueLocationCommand(
 	FGameplayTag Tag,
 	const TArray<FEntityHandle>& SelectedEntities,
 	const FVector& Location,
 	bool bCanInterrupt,
 	ERTSMoveNavigationScale NavigationScale,
-	bool bAbsolutePos, bool bLoop)
+	bool bAbsolutePos, bool bLoop, bool bReplaceQueue)
 {
 	constexpr int32 MaxQueuedCommandsPerEntity = 64;
 	FQueuedLocationCommand Order;
@@ -674,17 +681,20 @@ void URTSCommandSubsystem::QueueLocationCommand(
 	Order.bAbsolutePos = bAbsolutePos;
 	Order.bLoop = bLoop;
 
+	bool bAccepted = false;
 	TArray<FEntityHandle> ImmediateEntities;
 	ImmediateEntities.Reserve(SelectedEntities.Num());
 	for (const FEntityHandle& Entity : SelectedEntities)
 	{
-		if (ActiveQueuedLocationEntities.Contains(Entity) || IsEntityMoving(Entity))
+		// Only an RTS-owned task has a completion callback to advance this queue.
+		if (!bReplaceQueue && ActiveQueuedLocationEntities.Contains(Entity))
 		{
 			TArray<FQueuedLocationCommand>& Queue = QueuedLocationCommands.FindOrAdd(Entity);
 			const int32 Reserved = ActiveLoopCommands.Contains(Entity) ? 1 : 0;
 			if (Queue.Num() + Reserved < MaxQueuedCommandsPerEntity)
 			{
 				Queue.Add(Order);
+				bAccepted = true;
 			}
 			ActiveQueuedLocationEntities.Add(Entity);
 			continue;
@@ -693,21 +703,25 @@ void URTSCommandSubsystem::QueueLocationCommand(
 		ImmediateEntities.Add(Entity);
 	}
 
-	if (!ImmediateEntities.IsEmpty()
-		&& IssueMoveTo(this, ImmediateEntities, Location, bCanInterrupt, NavigationScale, {}, 0.f, nullptr, bAbsolutePos))
+	if (ImmediateEntities.IsEmpty()) return bAccepted;
+	// Queue replacement is committed on the execution peer after task creation, before Activate.
+	const FRTSCommandTasksPrepared Prepare = [&](const auto&, UMassBattleBPTaskAgentsChaseAttack*)
 	{
+		if (bReplaceQueue) ClearQueuedLocationCommands_S(this, ImmediateEntities);
 		if (bLoop)
 		{
-			for (const FEntityHandle& Entity : ImmediateEntities)
-			{
-				ActiveLoopCommands.Add(Entity, Order);
-			}
+			for (const FEntityHandle& Entity : ImmediateEntities) ActiveLoopCommands.Add(Entity, Order);
 		}
-		for (URTSCommandSubsystem* Owner : GetWorldCommandOwners(this))
-		{
-			Owner->RecordCommandTag(ImmediateEntities, Tag);
-		}
+	};
+	if (!IssueMoveTo(this, ImmediateEntities, Location, bCanInterrupt, NavigationScale, Prepare, 0.f, nullptr, bAbsolutePos))
+	{
+		return bAccepted;
 	}
+	for (URTSCommandSubsystem* Owner : GetWorldCommandOwners(this))
+	{
+		Owner->RecordCommandTag(ImmediateEntities, Tag);
+	}
+	return true;
 }
 
 void URTSCommandSubsystem::ClearQueuedLocationCommands(const TArray<FEntityHandle>& Entities)
@@ -1193,7 +1207,8 @@ bool URTSCommandSubsystem::IssueAttackTarget(UObject* WorldContext,
 	if (!FRTSMoveNavigationProviderRegistry::HasProvider(WorldContext))
 	{
 		// Keep the right-click chase timeout and its larger reticle. | 保留右键追击的超时与较大目标环。
-		const bool bSelectionOrder = WorldContext->IsA<URTSSelectionSubsystem>();
+		const bool bSelectionOrder = WorldContext->IsA<URTSSelectionSubsystem>()
+			|| WorldContext->IsA<URTSCommandParamPicker>();
 		FMBMoveFailCondition ChaseFailCondition;
 		ChaseFailCondition.StuckTimeLimit = bSelectionOrder ? 6.f : 0.f;
 		if (bSelectionOrder) ChaseFailCondition.StuckVelocityThreshold = 100.f;
@@ -1223,3 +1238,29 @@ void URTSCommandSubsystem::IssueCommandWithEntityTarget(FGameplayTag Tag, const 
 {
 	ExecuteCommand(Tag, GetSelectedMassEntities(), nullptr, TargetEntity, false);
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRTSOrderFlagsTest, "Winyunq.RTSInputSystem.Orders.QueueFlags",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRTSOrderFlagsTest::RunTest(const FString&)
+{
+	TestEqual(TEXT("Ordinary orders keep their wire value"), EncodeOrderFlags(false, false, false, false), 0);
+	TestEqual(TEXT("Append keeps its wire value"), EncodeOrderFlags(true, false, false, false), 1);
+	for (const bool bAbsolute : {false, true})
+	{
+		for (const bool bLoop : {false, true})
+		{
+			const int32 First = EncodeOrderFlags(true, bAbsolute, bLoop, true);
+			TestTrue(TEXT("A fresh route is valid"), ValidateOrderFlags(First, true));
+			TestEqual(TEXT("Following points append"), First & ~OrderReplaceQueue, EncodeOrderFlags(true, bAbsolute, bLoop, false));
+			TestFalse(TEXT("No replacement without a destination"), ValidateOrderFlags(First, false));
+			TestFalse(TEXT("No replacement outside a queue"), ValidateOrderFlags(First & ~OrderQueued, true));
+		}
+	}
+	TestFalse(TEXT("Unknown flags remain rejected"), ValidateOrderFlags(OrderFlagsMask + 1, true));
+	return true;
+}
+#endif

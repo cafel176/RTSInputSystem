@@ -113,6 +113,7 @@ public:
 	 * @param bNavigationRejected 可选输出。进入函数时置为 false，移动导航分批失败时置为 true。
 	 * @param bAbsolutePos 目标 Z 为实体中心的绝对世界高度。
 	 * @param bLoop 执行后把该位置命令重新追加到队尾，仅用于排队命令。
+	 * @param bReplaceQueue 仅用于新队列的首点。通过受令和导航检查后再替换旧队列。
 	 * @return 已发送联机请求、交付位置队列或成功执行原生命令时为 true。请求被入口拒绝或任务无法准备时为 false。
 	 */
 	static bool IssueCommandForEntities(UObject* WorldContext, FGameplayTag Tag,
@@ -121,7 +122,7 @@ public:
 		ERTSMoveNavigationScale NavigationScale = ERTSMoveNavigationScale::Auto,
 		const FRTSCommandTasksPrepared& TasksPrepared = {},
 		bool bTargetBehaviorsCanInterrupt = false, float AcceptanceRadiusOverride = 0.0f,
-		bool* bNavigationRejected = nullptr, bool bAbsolutePos = false, bool bLoop = false);
+		bool* bNavigationRejected = nullptr, bool bAbsolutePos = false, bool bLoop = false, bool bReplaceQueue = false);
 
 	/** Returns the common live order for the supplied Mass selection. Mixed orders return an empty tag. */
 	FGameplayTag GetActiveCommandTag(const TArray<FEntityHandle>& Entities) const;
@@ -191,7 +192,7 @@ private:
 	 */
 	bool SubmitLockstepCommand(FGameplayTag Tag, const TArray<FEntityHandle>& Entities,
 		const FVector* Location, FEntityHandle Target, bool bQueue, ERTSMoveNavigationScale Scale,
-		bool bAbsolutePos, bool bLoop);
+		bool bAbsolutePos, bool bLoop, bool bReplaceQueue);
 	void ExecuteCommand(
 		FGameplayTag Tag,
 		const TArray<FEntityHandle>& SelectedEntities,
@@ -201,13 +202,13 @@ private:
 		ERTSMoveNavigationScale NavigationScale =
 			ERTSMoveNavigationScale::Auto
 	);
-	void QueueLocationCommand(
+	bool QueueLocationCommand(
 		FGameplayTag Tag,
 		const TArray<FEntityHandle>& SelectedEntities,
 		const FVector& Location,
 		bool bCanInterrupt,
 		ERTSMoveNavigationScale NavigationScale,
-		bool bAbsolutePos = false, bool bLoop = false);
+		bool bAbsolutePos, bool bLoop, bool bReplaceQueue);
 	void ClearQueuedLocationCommands(const TArray<FEntityHandle>& Entities);
 	void AdvanceQueuedLocationCommands(const TArray<FEntityHandle>& Entities);
 
@@ -217,7 +218,6 @@ private:
 	UFUNCTION()
 	void HandleMoveTaskTransferred(const TArray<FEntityHandle>& Entities);
 
-	bool IsEntityMoving(const FEntityHandle& Entity) const;
 	/**
 	 * @brief 为指定 Mass 实体准备并启动移动任务。
 	 * @details 先计算导航批次，再按批建立任务并在激活前通知 TasksPrepared。导航批次为空或准备失败时拒绝发令。

@@ -5,6 +5,8 @@
 #if WITH_RTS_MASS_BATTLE_SYSTEM
 #include "RTSRlCommandHandler.h"
 #include "MassBattleSystemSubsystem.h"
+#include "Engine/Engine.h"
+#include "Engine/GameInstance.h"
 #include "Engine/World.h" // FWorldDelegates：子系统未就绪时兜底注入处理器
 #endif
 #include "GameplayTagsManager.h"
@@ -99,25 +101,34 @@ void FRTSInputSystemModule::StartupModule()
 }
 
 #if WITH_RTS_MASS_BATTLE_SYSTEM
+namespace
+{
+	// Track only handlers this module owns. An unrelated PIE world can have a different game instance.
+	TMap<TWeakObjectPtr<UMassBattleSystemSubsystem>, FRlCommandHandler*> InstalledHandlers;
+
+	void InstallRlHandler(UWorld* World)
+	{
+		UGameInstance* Game = World && World->IsGameWorld() ? World->GetGameInstance() : nullptr;
+		UMassBattleSystemSubsystem* System = Game ? Game->GetSubsystem<UMassBattleSystemSubsystem>() : nullptr;
+		if (!System || System->GetRlCommandHandler()) return;
+		for (auto It = InstalledHandlers.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid()) It.RemoveCurrent();
+		}
+		System->SetRlCommandHandler(MakeUnique<FRTSRlCommandHandler>());
+		InstalledHandlers.Add(System, System->GetRlCommandHandler());
+	}
+}
+
 void FRTSInputSystemModule::HandleRlCommandHandlerInjection()
 {
-	if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+	if (GEngine)
 	{
-		Subsystem->SetRlCommandHandler(MakeUnique<FRTSRlCommandHandler>());
+		for (const FWorldContext& Context : GEngine->GetWorldContexts()) InstallRlHandler(Context.World());
 	}
 
-	// A new PIE session creates a new game instance, even if the module is already loaded.
 	WorldInitializationHandle = FWorldDelegates::OnPostWorldInitialization.AddLambda(
-		[](UWorld* World, const FWorldInitializationValues)
-		{
-			if (World && World->IsGameWorld())
-			{
-				if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
-				{
-					Subsystem->SetRlCommandHandler(MakeUnique<FRTSRlCommandHandler>());
-				}
-			}
-		});
+		[](UWorld* World, const FWorldInitializationValues) { InstallRlHandler(World); });
 }
 #endif
 
@@ -125,10 +136,12 @@ void FRTSInputSystemModule::ShutdownModule()
 {
 #if WITH_RTS_MASS_BATTLE_SYSTEM
 	FWorldDelegates::OnPostWorldInitialization.Remove(WorldInitializationHandle);
-	if (UMassBattleSystemSubsystem* Subsystem = UMassBattleSystemSubsystem::GetInstance())
+	for (const auto& Pair : InstalledHandlers)
 	{
-		Subsystem->SetRlCommandHandler(nullptr);
+		UMassBattleSystemSubsystem* System = Pair.Key.Get();
+		if (System && System->GetRlCommandHandler() == Pair.Value) System->SetRlCommandHandler(nullptr);
 	}
+	InstalledHandlers.Reset();
 #endif
 }
 
