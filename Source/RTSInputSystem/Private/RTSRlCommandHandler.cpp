@@ -2,6 +2,7 @@
 
 #if WITH_RTS_MASS_BATTLE_SYSTEM
 #include "RTSCommandSubsystem.h"
+#include "RTSOrderEligibility.h"
 #include "MassAPISubsystem.h"
 #include "Fragments/Move.h"
 #include "Engine/World.h"
@@ -36,64 +37,30 @@ bool FRTSRlCommandHandler::HandleRlCommand(UObject* WorldContextObject, const FR
 		return false;
 	}
 
-	// 只接管移动类命令：Move → RTS.Command.Move，AttackMove → RTS.Command.Attack。
-	// Attack（指定目标攻击）、Stop 等其余命令不在本处理器职责内，交回默认执行。
-	FGameplayTag CommandTag;
-	switch (Command.Action)
+	const bool bStop = Command.Action == FRlActionType::Stop;
+	if (!bStop && Command.Action != FRlActionType::Move && Command.Action != FRlActionType::AttackMove)
 	{
-	case FRlActionType::Move:
-		CommandTag = GetRlCommandTag(RlMoveTagName);
-		break;
-	case FRlActionType::AttackMove:
-		CommandTag = GetRlCommandTag(RlAttackTagName);
-		break;
-	case FRlActionType::Stop:
+		return false;
+	}
+	if (!bStop && Command.TargetXs.IsEmpty() && Command.TargetYs.IsEmpty()) return false;
+
+	// Ordinary XY and Stop are executed by the default handler. Drop the RTS queue
+	// only for connected recipients that can actually receive that replacement.
+	if (bStop || (!Command.bQueued && !Command.bUseTargetZs))
 	{
-		//停止指令，清除指令队列
+		TArray<FEntityHandle> Replaced;
 		for (const int32 ActorId : Command.ActorIds)
 		{
 			const FEntityHandle Handle = MB->FindEntityByUID(ActorId);
-			if (!Handle.IsSet())
-			{
-				continue;
-			}
-			URTSCommandSubsystem::ClearQueuedLocationCommands_S(WorldContextObject, { Handle });
+			if (CanReceiveRTSOrder(*Mass, Handle)) Replaced.Add(Handle);
 		}
-	}
-		return false;
-	default:
-		return false;
-	}
-	if (!CommandTag.IsValid())
-	{
-		return false;
-	}
-	if (!Command.bQueued)
-	{
-		//非队列指令，清楚指令队列，
-		for (const int32 ActorId : Command.ActorIds)
-		{
-			const FEntityHandle Handle = MB->FindEntityByUID(ActorId);
-			if (!Handle.IsSet())
-			{
-				continue;
-			}
-			URTSCommandSubsystem::ClearQueuedLocationCommands_S(WorldContextObject, { Handle });
-		}
-	}
-	//非队列指令，也非Z轴机动，则不处理
-	if (!Command.bQueued && !Command.bUseTargetZs)
-	{
+		if (!Replaced.IsEmpty()) URTSCommandSubsystem::ClearQueuedLocationCommands_S(WorldContextObject, Replaced);
 		return false;
 	}
 
-
-	// 位置目标按下标与主体一一对应（GetTargetXY 的取值规则）；无位置目标的命令
-	// 无法表达为移动指令，交回默认执行。
-	if (Command.TargetXs.Num() == 0 && Command.TargetYs.Num() == 0)
-	{
-		return false;
-	}
+	const FGameplayTag CommandTag = GetRlCommandTag(
+		Command.Action == FRlActionType::Move ? RlMoveTagName : RlAttackTagName);
+	if (!CommandTag.IsValid()) return false;
 
 	// 每个实体单独下发自己的目标点：IssueCommandForEntities 的 Location 是单值，
 	// RL 命令里各主体目标可以不同，因此按主体逐条转发。失效 UID 直接跳过
@@ -101,7 +68,7 @@ bool FRTSRlCommandHandler::HandleRlCommand(UObject* WorldContextObject, const FR
 	for (int32 SubjectIndex = 0; SubjectIndex < Command.ActorIds.Num(); ++SubjectIndex)
 	{
 		const FEntityHandle Handle = MB->FindEntityByUID(Command.ActorIds[SubjectIndex]);
-		if (!Handle.IsSet())
+		if (!CanReceiveRTSOrder(*Mass, Handle))
 		{
 			continue;
 		}
@@ -123,8 +90,9 @@ bool FRTSRlCommandHandler::HandleRlCommand(UObject* WorldContextObject, const FR
 			ERTSMoveNavigationScale::Auto, FRTSCommandTasksPrepared(),
 			false, 0.0f, nullptr, Command.bUseTargetZs && EntityCanFly, Command.bUseLoopQueue))
 		{
-			// 任一主体下发失败则视为未处理，整体交回默认执行路径。
-			return false;
+			// A rejected unit keeps its previous order. Returning false would replay
+			// already accepted subjects as ordinary XY commands and erase their altitude.
+			UE_LOG(LogTemp, Verbose, TEXT("Rejected RTS command for UID %d"), Command.ActorIds[SubjectIndex]);
 		}
 	}
 

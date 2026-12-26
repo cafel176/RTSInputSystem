@@ -11,6 +11,9 @@
 #include "Fragments/Navigation.h"
 #include "Fragments/Return.h"
 #include "Fragments/Trace.h"
+#if __has_include("Fragments/QueryShared.h")
+#include "Fragments/QueryShared.h"
+#endif
 #include "Fragments/Transform.h"
 #include "FuncLibs/MassBattleFuncLib.h"
 #include "MassAPISubsystem.h"
@@ -239,8 +242,14 @@ void URTSAgentsChaseAttackTask::Activate()
 		FEntityFlagFragment* Flags = Mass.GetFragmentPtr<FEntityFlagFragment>(Entity);
 		const FDeterminism* Det = Mass.GetFragmentPtr<FDeterminism>(Entity);
 		const FTrace* Trace = Mass.GetFragmentPtr<FTrace>(Entity);
-		if (!Moving || !Tracing || !Flags || !Det || !Trace
-			|| !Mass.MatchQuery(Target, Trace->Query.ToEntityQuery()))
+#if __has_include("Fragments/QueryShared.h")
+		const FQueryShared* Queries = Mass.GetSharedFragmentPtr<FQueryShared>(Entity);
+		const FMassBattleQuery* TargetFilter = Queries ? &Queries->TraceQuery : nullptr;
+#else
+		const FMassBattleQuery* TargetFilter = Trace ? &Trace->Query : nullptr;
+#endif
+		if (!Moving || !Tracing || !Flags || !Det || !Trace || !TargetFilter
+			|| !Mass.MatchQuery(Target, TargetFilter->ToEntityQuery()))
 		{
 			Lifetime.Failed.Add(Entity);
 			continue;

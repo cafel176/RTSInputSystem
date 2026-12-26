@@ -30,6 +30,8 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
+#include "RTSAutomationFixtures.h"
 #include "Materials/MaterialInterface.h"
 #include "MaterialShared.h"
 #include "RHI.h"
@@ -244,6 +246,14 @@ const URTSInputPanelSettings* RTSUnitTypeProtocol::GetSettings()
 			TEXT("Could not read RTS unit protocol defaults from %s."),
 			*PluginConfigPath);
 		return Settings;
+	}
+
+	// Keep the same override order when a custom ini category is not preloaded by UE.
+	const FString ProjectDefaults = FConfigCacheIni::NormalizeConfigIniPath(
+		FPaths::Combine(FPaths::ProjectConfigDir(), TEXT("DefaultRTSInputSystem.ini")));
+	if (FPaths::FileExists(ProjectDefaults))
+	{
+		PluginDefaults.Combine(ProjectDefaults, true);
 	}
 
 	UObject::FLoadConfigParams LoadParams;
@@ -488,6 +498,30 @@ bool FRTSOfficerCommandCardTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRTSProtocolLookupTest, "Winyunq.RTSInputSystem.ProtocolLookup",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRTSProtocolLookupTest::RunTest(const FString& Parameters)
+{
+	// Exercise the collision rule even if a host later renumbers its units.
+	auto* Fixture = NewObject<URTSInputPanelSettings>(GetTransientPackage(), NAME_None, RF_Transient);
+	auto& Rows = Fixture->MassUnitTypeProtocols;
+	Rows.Reset();
+	Rows.SetNum(2);
+	Rows[0].SubTypeIndex = Rows[1].SubTypeIndex = 52;
+	Rows[0].UnitAssetPath = TEXT("/Game/Test/ResearchCenter.ResearchCenter");
+	Rows[1].UnitAssetPath = TEXT("/Game/Test/Tank.Tank");
+
+	using RTSUnitTypeProtocol::FindByNetworkKeyOrSubType;
+	const FName Tank(*Rows[1].UnitAssetPath);
+	TestTrue(TEXT("Exact key wins a subtype collision"), FindByNetworkKeyOrSubType(Fixture, Tank, 52) == &Rows[1]);
+	TestTrue(TEXT("Exact key survives a stale subtype"), FindByNetworkKeyOrSubType(Fixture, Tank, 99) == &Rows[1]);
+	TestTrue(TEXT("An empty key resolves the first subtype entry"), FindByNetworkKeyOrSubType(Fixture, NAME_None, 52) == &Rows[0]);
+	TestTrue(TEXT("An unknown key falls back to subtype"), FindByNetworkKeyOrSubType(Fixture, TEXT("Missing"), 52) == &Rows[0]);
+	TestNull(TEXT("No matches return no protocol"), FindByNetworkKeyOrSubType(Fixture, TEXT("Missing"), 99));
+	return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FRTSTankAssetIdentityProtocolTest,
 	"Winyunq.RTSInputSystem.TankAssetIdentityProtocol",
@@ -495,38 +529,47 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FRTSTankAssetIdentityProtocolTest::RunTest(const FString& Parameters)
 {
-	const URTSInputPanelSettings* Settings = RTSUnitTypeProtocol::GetSettings();
-	if (!TestNotNull(TEXT("RTS input panel settings"), Settings))
+	const auto* Settings = RTSUnitTypeProtocol::GetSettings();
+	if (!TestNotNull(TEXT("RTS input panel settings"), Settings)) return false;
+
+	const bool bMassSim = RTSAutomationFixtures::IsMassSim();
+	const FName TankKey(bMassSim
+		? TEXT("/Game/Unit/Actor/Army/Tank/France/MCPGenerated/France_Renault_FT17_MG/France_Renault_FT17_MG.France_Renault_FT17_MG")
+		: TEXT("/Game/Unit/Common/TankFactory/LightTank/MachineGunTank/Unit.Unit"));
+	const auto* Tank = RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(Settings, TankKey, 52);
+	if (TestNotNull(TEXT("Tank identity resolves a protocol"), Tank))
 	{
-		return false;
+		TestEqual(TEXT("Tank key matched without a subtype fallback"), FName(*Tank->UnitAssetPath), TankKey);
+		TestEqual(TEXT("Tank type"), Tank->TypeKey, FString(bMassSim
+			? TEXT("Mass.France.Armor.Tank.RenaultFT17MG")
+			: TEXT("Mass.Common.Armor.Common_Tank_TwinMachineGun_Handpainted")));
+		if (bMassSim) TestEqual(TEXT("Renault shares subtype 52 with the research center"), Tank->SubTypeIndex, 52);
 	}
-	const FName TankKey(TEXT("/Game/Unit/Common/TankFactory/LightTank/MachineGunTank/Unit.Unit"));
-	const FRTSMassUnitTypeProtocol* Tank =
-		RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(Settings, TankKey, 52);
-	if (TestNotNull(TEXT("Exact tank asset identity resolves a protocol"), Tank))
-	{
-		TestEqual(TEXT("Subtype collision resolves to the tank protocol"),
-			Tank->TypeKey, FString(TEXT("Mass.Common.Armor.Common_Tank_TwinMachineGun_Handpainted")));
-	}
-	const FRTSMassUnitTypeProtocol* Legacy =
-		RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(Settings, NAME_None, 52);
+	const auto* Legacy = RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(Settings, NAME_None, 52);
 	if (TestNotNull(TEXT("Legacy subtype fallback remains available"), Legacy))
 	{
-		TestEqual(TEXT("Legacy subtype 52 remains the research center"),
-			Legacy->TypeKey, FString(TEXT("Mass.Structure.ResearchCenter")));
+		TestEqual(TEXT("Legacy subtype 52 remains the research center"), Legacy->TypeKey, FString(TEXT("Mass.Structure.ResearchCenter")));
 	}
-	TSet<FString> TankPaths;
+
+	TSet<FName> TankPaths;
 	for (const FRTSMassUnitTypeProtocol& Protocol : Settings->MassUnitTypeProtocols)
 	{
-		if ((Protocol.UnitAssetPath.StartsWith(TEXT("/Game/Unit/Actor/Army/Tank/")) || Protocol.UnitAssetPath.Contains(TEXT("/TankFactory/")) || (Protocol.UnitAssetPath.Contains(TEXT("/VehicleFactory/")) && !Protocol.UnitAssetPath.Contains(TEXT("/AntiTankGun/")))))
-		{
-			TestTrue(TEXT("Tank asset protocol path is unique"),
-				!TankPaths.Contains(Protocol.UnitAssetPath));
-			TankPaths.Add(Protocol.UnitAssetPath);
-		}
+		const FString& Path = Protocol.UnitAssetPath;
+		if (!Path.StartsWith(TEXT("/Game/Unit/Actor/Army/Tank/")) && !Path.Contains(TEXT("/TankFactory/"))
+			&& !(Path.Contains(TEXT("/VehicleFactory/")) && !Path.Contains(TEXT("/AntiTankGun/")))) continue;
+		const FName Key(*Path);
+		TestFalse(FString::Printf(TEXT("Duplicate tank path %s"), *Path), TankPaths.Contains(Key));
+		TankPaths.Add(Key);
+		TestTrue(FString::Printf(TEXT("Exact protocol for %s"), *Path),
+			RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(Settings, Key, INDEX_NONE) == &Protocol);
 	}
-	TestEqual(TEXT("All active tank slots have exact identity protocols"), TankPaths.Num(), 164);
-	return true;
+	TestTrue(TEXT("Configured tank identity is part of the catalog"), TankPaths.Contains(TankKey));
+	if (!bMassSim)
+	{
+		TestEqual(TEXT("All active tank slots have exact identity protocols"), TankPaths.Num(), 164);
+	}
+	AddInfo(FString::Printf(TEXT("Checked %d distinct tank and factory protocol paths"), TankPaths.Num()));
+	return !HasAnyErrors();
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -541,11 +584,25 @@ bool FRTSMassSimCommandCardTest::RunTest(const FString& Parameters)
 
 	const FGameplayTag Move = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Move"));
 	const FGameplayTag Attack = FGameplayTag::RequestGameplayTag(TEXT("RTS.Command.Attack"));
-	TSet<FString> Paths;
+	// The required roster is independent of the configured rows. Additional units must pass the same checks.
+	TSet<FString> Required = {
+		TEXT("Pilot"), TEXT("FCZ"), TEXT("Air_CH"), TEXT("KVD003"), TEXT("Air_X5S"), TEXT("WRJ"),
+		TEXT("TXBZC"), TEXT("UAV_DZZZWRC"), TEXT("Catcher"), TEXT("FTK_HJ9"), TEXT("MS"), TEXT("Wheel_PBZHC"),
+		TEXT("P0_FPV"), TEXT("P0_Fiber"), TEXT("P0_Racer"), TEXT("P0_CIWS"), TEXT("P0_Net")
+	};
+	TSet<FName> Paths;
+	TSet<FName> Types;
 	for (const FRTSMassUnitTypeProtocol& Card : Settings->MassUnitTypeProtocols)
 	{
-		if (!Card.TypeKey.StartsWith(TEXT("Mass.MASSSIM."))) continue;
-		Paths.Add(Card.UnitAssetPath);
+		FString UnitName = Card.TypeKey;
+		if (!UnitName.RemoveFromStart(TEXT("Mass.MASSSIM."), ESearchCase::CaseSensitive)) continue;
+		const bool bRequired = Required.Remove(UnitName) > 0;
+		const FName Path(*Card.UnitAssetPath);
+		const FName Type(*Card.TypeKey);
+		TestFalse(Card.TypeKey + TEXT(" duplicate asset path"), Paths.Contains(Path));
+		TestFalse(Card.TypeKey + TEXT(" duplicate type"), Types.Contains(Type));
+		Paths.Add(Path);
+		Types.Add(Type);
 		const UMassBattleAgentConfigDataAsset* Asset =
 			LoadObject<UMassBattleAgentConfigDataAsset>(nullptr, *Card.UnitAssetPath);
 		if (!TestNotNull(*Card.UnitAssetPath, Asset)) continue;
@@ -555,8 +612,11 @@ bool FRTSMassSimCommandCardTest::RunTest(const FString& Parameters)
 		const auto* Resolved = RTSUnitTypeProtocol::FindByNetworkKeyOrSubType(
 			Settings, FName(*Asset->GetPathName()), Index);
 		TestTrue(Card.TypeKey + TEXT(" exact asset match"), Resolved == &Card);
-		const bool bMobile = Card.TypeKey != TEXT("Mass.MASSSIM.P0_CIWS") && Card.TypeKey != TEXT("Mass.MASSSIM.P0_Net");
-		TestEqual(Card.TypeKey + TEXT(" movement"), bool(Asset->Move.bEnable), bMobile);
+		const bool bMobile = Asset->Move.bEnable;
+		if (bRequired)
+		{
+			TestEqual(Card.TypeKey + TEXT(" movement"), bMobile, UnitName != TEXT("P0_CIWS") && UnitName != TEXT("P0_Net"));
+		}
 		TestEqual(Card.TypeKey + TEXT(" move button"),
 			RTSUnitTypeProtocol::ExposesCommandButton(Settings, Card, Move), bMobile);
 		TestEqual(Card.TypeKey + TEXT(" attack"),
@@ -569,8 +629,9 @@ bool FRTSMassSimCommandCardTest::RunTest(const FString& Parameters)
 				Legacy && !RTSUnitTypeProtocol::ExposesCommandButton(Settings, *Legacy, Move));
 		}
 	}
-	TestEqual(TEXT("Equip1217, original UAV and five P0 models"), Paths.Num(), 17);
-	return true;
+	for (const FString& Missing : Required) AddError(TEXT("Missing command card Mass.MASSSIM.") + Missing);
+	AddInfo(FString::Printf(TEXT("Checked %d MASSSIM command cards"), Paths.Num()));
+	return !HasAnyErrors();
 }
 #endif
 
@@ -814,14 +875,47 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRTSEastAsiaInfantryTest, "Winyunq.RTSInputSyst
 bool FRTSEastAsiaInfantryTest::RunTest(const FString& Parameters)
 {
 	UWorld* World = UWorld::CreateWorld(EWorldType::None, false);
+	if (!TestNotNull(TEXT("Temporary faction test world"), World)) return false;
+	ON_SCOPE_EXIT { World->DestroyWorld(false); };
 	World->URL.AddOption(TEXT("Theater=EastAsia"));
+
+	if (RTSAutomationFixtures::IsMassSim())
+	{
+		// MASSSIM uses its own infantry assets without the WWII faction production tables.
+		// A theater or militia command must not replace those units with the generic infantry.
+		const auto* Settings = GetSettings();
+		if (!TestNotNull(TEXT("Unit settings"), Settings)) return false;
+		for (const TCHAR* Role : { TEXT("Mass.MASSSIM.Pilot"), TEXT("Mass.MASSSIM.Catcher") })
+		{
+			const auto* Card = Settings->MassUnitTypeProtocols.FindByPredicate(
+				[Role](const FRTSMassUnitTypeProtocol& Row) { return Row.TypeKey == Role; });
+			if (!TestNotNull(Role, Card)) continue;
+			const FSoftObjectPath Unit(Card->UnitAssetPath);
+			TestTrue(FString::Printf(TEXT("%s has a usable infantry renderer"), Role), HasInfantryVisuals(Unit));
+			for (const TCHAR* Theater : { TEXT("EastAsia"), TEXT("Europe") })
+			{
+				World->URL.RemoveOption(TEXT("Theater="));
+				World->URL.AddOption(*(FString(TEXT("Theater=")) + Theater));
+				for (int32 Team : { 1, 3, 10, 11, 24, 99 })
+				{
+					const FString Label = FString::Printf(TEXT("%s %s team %d"), Role, Theater, Team);
+					TestTrue(Label + TEXT(" preserves asset identity"), ResolveFactionUnitConfig(World, Team, Unit) == Unit);
+					TestTrue(Label + TEXT(" preserves the unassigned militia role"),
+						ResolveFactionUnitConfig(World, Team, Unit, TEXT("RTS.Command.Train.Militia")) == Unit);
+				}
+			}
+		}
+		return !HasAnyErrors();
+	}
+
 	const FSoftObjectPath Generic(GenericInfantry);
 	TestTrue(TEXT("Generic renderer"), HasInfantryVisuals(Generic));
 	for (const auto& Pair : TMap<int32, FString>{{1, TEXT("Japan_Rifleman")}, {3, TEXT("Nationalist_Helmet")},
 		{10, TEXT("EighthRoute")}, {11, TEXT("Regional")}, {24, TEXT("Regional")}})
 	{
 		const auto Resolved = ResolveFactionUnitConfig(World, Pair.Key, Generic);
-		TestTrue(*Resolved.ToString(), Resolved.GetAssetName().Contains(Pair.Value));
+		TestTrue(FString::Printf(TEXT("East Asia team %d resolves %s"), Pair.Key, *Pair.Value),
+			Resolved.GetAssetName().Contains(Pair.Value) && HasInfantryVisuals(Resolved));
 		TestTrue(TEXT("Militia and implicit infantry agree"), Resolved == ResolveFactionUnitConfig(
 			World, Pair.Key, Generic, TEXT("RTS.Command.Train.Militia")));
 	}
@@ -838,9 +932,11 @@ bool FRTSEastAsiaInfantryTest::RunTest(const FString& Parameters)
 			UClass* Class = Config ? Config->Visualize.RendererClass.LoadSynchronous() : nullptr;
 			if (!Class) { AddError(Path.ToString()); continue; }
 			const auto* Renderer = Class->GetDefaultObject<AMassBattleAgentRenderer>();
+			if (!TestNotNull(Path.ToString(), Renderer) || !TestNotNull(TEXT("Infantry mesh"), static_cast<UStaticMesh*>(Renderer->AgentMesh))) continue;
 			for (const auto& Slot : Renderer->AgentMesh->GetStaticMaterials())
 			{
 				auto* Material = Slot.MaterialInterface.Get();
+				if (!TestNotNull(TEXT("Infantry material"), Material)) continue;
 				auto* Resource = Material->GetMaterialResource(GMaxRHIShaderPlatform);
 				if (!TestNotNull(Material->GetPathName(), Resource)) { continue; }
 				if (!Resource->IsGameThreadShaderMapComplete())
@@ -859,10 +955,11 @@ bool FRTSEastAsiaInfantryTest::RunTest(const FString& Parameters)
 	World->URL.AddOption(TEXT("Theater=Europe"));
 	for (int32 Team : {1, 2, 8, 15})
 	{
-		TestTrue(TEXT("European infantry proxy"), ResolveFactionUnitConfig(World, Team, Generic) != Generic);
+		const auto Variant = ResolveFactionUnitConfig(World, Team, Generic);
+		TestTrue(FString::Printf(TEXT("European infantry proxy for team %d"), Team),
+			Variant != Generic && HasInfantryVisuals(Variant));
 	}
-	World->DestroyWorld(false);
-	return true;
+	return !HasAnyErrors();
 }
 #endif
 

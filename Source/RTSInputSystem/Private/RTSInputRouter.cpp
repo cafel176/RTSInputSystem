@@ -431,7 +431,8 @@ bool URTSInputRouter::IsNavigationTestActive() const
 
 bool URTSInputRouter::BeginPickingParams(bool (URTSCommandParamPicker::*StartFn)())
 {
-	if (!StartFn)
+	auto* Controller = Cast<ARTSMinimalPlayerController>(ResolvePlayerController());
+	if (!StartFn || (Controller && Controller->IsCameraLockedToEntity()))
 	{
 		return false;
 	}

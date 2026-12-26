@@ -62,23 +62,52 @@ namespace
 	{
 		const FBox MeshBounds = Renderer->AgentMesh->GetBoundingBox();
 #if RTS_HAS_RENDERING_HEADERS
-		UMassBattleATTDataAsset* AnimationData = Renderer->BoneAnimDataAsset.Get();
-		const FMassBattleBoneStream* ExtraStream = Renderer->ExtraBoneStreams.FindByPredicate(
-			[](const FMassBattleBoneStream& Stream) { return Stream.DataAsset || Stream.Skeleton; });
-		if (!AnimationData && ExtraStream) AnimationData = ExtraStream->DataAsset.Get();
-		// 头像渲染热路径禁止同步加载；骨骼网格应在 PreparePortraitPreviewComponent / 地图加载阶段预加载。
-		USkeletalMesh* SkeletalMesh = AnimationData ? AnimationData->SkeletalMesh.Get() : nullptr;
-		const FReferenceSkeleton* ReferenceSkeleton = SkeletalMesh ? &SkeletalMesh->GetRefSkeleton()
-			: (ExtraStream && ExtraStream->Skeleton ? &ExtraStream->Skeleton->GetReferenceSkeleton() : nullptr);
+		auto IsHead = [](const FName Bone)
+		{
+			const FString Name = Bone.ToString().ToLower();
+			return Name == TEXT("head") || Name.EndsWith(TEXT("_head"))
+				|| Name.EndsWith(TEXT(":head")) || Name.StartsWith(TEXT("head_"));
+		};
+		// Source skeletal meshes are stripped from cooked ATT assets. The baked pose table has
+		// component-space positions in the same space as the rendered mesh, including the root.
+		auto BakedHead = [&](const UMassBattleATTDataAsset* Library, FBox& OutBounds)
+		{
+			if (!Library || !Library->RagdollPose.IsValid()) return false;
+			const FRagdollPoseTable& Pose = Library->RagdollPose;
+			const int32 Slot = Pose.BoneNames.IndexOfByPredicate(IsHead);
+			if (Slot == INDEX_NONE || Slot >= Pose.NumBones()) return false;
+			const FVector4f& Position = Pose.PosScale[Slot]; // first baked frame
+			const double Radius = FMath::Max(0.1, MeshBounds.GetExtent().Z * 0.16);
+			const FVector Center(Position.X, Position.Y, Position.Z + Radius * 0.4);
+			const FVector Extent(Radius * 0.85, Radius * 0.85, Radius * 1.15);
+			OutBounds = FBox(Center - Extent, Center + Extent);
+			return true;
+		};
+		FBox HeadBounds(ForceInit);
+		if (BakedHead(Renderer->BoneAnimDataAsset.Get(), HeadBounds)) return HeadBounds;
+		for (const FMassBattleBoneStream& Stream : Renderer->ExtraBoneStreams)
+		{
+			if (BakedHead(Stream.DataAsset.Get(), HeadBounds)) return HeadBounds;
+		}
+#if WITH_EDITORONLY_DATA
+		// Libraries without body tracks can still use the resident source mesh in the editor.
+		const USkeletalMesh* Mesh = Renderer->BoneAnimDataAsset ? Renderer->BoneAnimDataAsset->SkeletalMesh.Get() : nullptr;
+		if (!Mesh)
+		{
+			for (const FMassBattleBoneStream& Stream : Renderer->ExtraBoneStreams)
+			{
+				Mesh = Stream.DataAsset ? Stream.DataAsset->SkeletalMesh.Get() : nullptr;
+				if (Mesh) break;
+			}
+		}
+		const FReferenceSkeleton* ReferenceSkeleton = Mesh ? &Mesh->GetRefSkeleton() : nullptr;
 		if (ReferenceSkeleton)
 		{
 			const FReferenceSkeleton& Skeleton = *ReferenceSkeleton;
 			const TArray<FTransform>& Pose = Skeleton.GetRefBonePose();
 			for (int32 Index = 0; Index < Skeleton.GetNum(); ++Index)
 			{
-				const FString Name = Skeleton.GetBoneName(Index).ToString().ToLower();
-				if (Name != TEXT("head") && !Name.EndsWith(TEXT("_head"))
-					&& !Name.EndsWith(TEXT(":head")) && !Name.StartsWith(TEXT("head_"))) continue;
+				if (!IsHead(Skeleton.GetBoneName(Index))) continue;
 				FTransform Head = Pose[Index];
 				for (int32 Parent = Skeleton.GetParentIndex(Index); Parent != INDEX_NONE;
 					Parent = Skeleton.GetParentIndex(Parent)) Head *= Pose[Parent];
@@ -90,6 +119,7 @@ namespace
 				return FBox(Center - Extent, Center + Extent);
 			}
 		}
+#endif
 #endif
 
 		// Look along the longer horizontal axis so non-character models fill the portrait.
@@ -306,9 +336,7 @@ bool URTSActiveGroupWidget::StartSelectedUnitPortrait(const FRTSUnitData& Data)
 	}
 
 	const FVisualizing* Visualizing = MassAPI->GetFragmentPtr<FVisualizing>(Data.EntityHandle);
-	AMassBattleAgentRenderer* Renderer = Visualizing
-		? Cast<AMassBattleAgentRenderer>(Visualizing->RendererActor.Get())
-		: nullptr;
+	AMassBattleAgentRenderer* Renderer = ResolveRTSAgentRenderer(this, Visualizing);
 	if (!Renderer
 		|| Visualizing->RenderBatchId < 0
 		|| Visualizing->InstanceId < 0
@@ -453,11 +481,13 @@ void URTSActiveGroupWidget::PreparePortraitPreviewComponent(
 	{
 		return;
 	}
-#if RTS_HAS_RENDERING_HEADERS
-	if (Renderer->BoneAnimDataAsset && !Renderer->BoneAnimDataAsset->SkeletalMesh.IsNull()
-		&& !Renderer->BoneAnimDataAsset->SkeletalMesh.IsValid())
+#if RTS_HAS_RENDERING_HEADERS && WITH_EDITORONLY_DATA
+	if (!Renderer->BoneAnimDataAsset || !Renderer->BoneAnimDataAsset->SkeletalMesh.LoadSynchronous())
 	{
-		Renderer->BoneAnimDataAsset->SkeletalMesh.LoadSynchronous();
+		for (const FMassBattleBoneStream& Stream : Renderer->ExtraBoneStreams)
+		{
+			if (Stream.DataAsset && Stream.DataAsset->SkeletalMesh.LoadSynchronous()) break;
+		}
 	}
 #endif
 	UNiagaraComponent* Preview = NewObject<UNiagaraComponent>(
@@ -600,7 +630,7 @@ bool URTSActiveGroupWidget::UpdatePortraitPreview()
 	AMassBattleAgentRenderer* Renderer = PortraitSourceRenderer.Get();
 	if (!Visualizing
 		|| !IsValid(Renderer)
-		|| Visualizing->RendererActor.Get() != Renderer
+		|| ResolveRTSAgentRenderer(this, Visualizing) != Renderer
 		|| !IsValid(Renderer->AgentMesh))
 	{
 		return false;

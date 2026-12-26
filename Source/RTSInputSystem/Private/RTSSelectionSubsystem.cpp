@@ -54,6 +54,12 @@
 #include "HAL/FileManager.h"
 #include "ImageUtils.h"
 #include "Misc/Paths.h"
+#include "Misc/PackageName.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
+#endif
 #include "Algo/AllOf.h"
 #include "Engine/AssetManager.h"
 #include "Engine/ObjectLibrary.h"
@@ -534,9 +540,27 @@ namespace
 		return LoadDefaultUnitAvatar();
 	}
 
+	// The shared panel config also names optional widgets and artwork from the original RTS project.
+	// Preserve host overrides. Only the WW2 icon set was moved into the plugin under the same names.
+	FSoftObjectPath ResolveOptionalHudAsset(const FSoftObjectPath& Path)
+	{
+		if (Path.IsNull() || Path.ResolveObject()) return Path;
+		const FString Package = Path.GetLongPackageName();
+		if (!Package.StartsWith(TEXT("/Game/UI/HeadUpDisplay/")) || FPackageName::DoesPackageExist(Package)) return Path;
+		if (Package.StartsWith(TEXT("/Game/UI/HeadUpDisplay/WW2Unified/")))
+		{
+			const FString Name = Path.GetAssetName();
+			const FSoftObjectPath Bundled(TEXT("/RTSInputSystem/CommandIcons/") + Name + TEXT(".") + Name);
+			if (Bundled.ResolveObject() || FPackageName::DoesPackageExist(Bundled.GetLongPackageName())) return Bundled;
+		}
+		return FSoftObjectPath();
+	}
+
 	UTexture2D* LoadConfiguredTexture(const TSoftObjectPtr<UTexture2D>& Texture)
 	{
-		return Texture.IsNull() ? nullptr : Texture.LoadSynchronous();
+		if (Texture.IsNull() || Texture.IsValid()) return Texture.Get();
+		const FSoftObjectPath Path = ResolveOptionalHudAsset(Texture.ToSoftObjectPath());
+		return Path.IsNull() ? nullptr : Cast<UTexture2D>(Path.TryLoad());
 	}
 
 	void ReadCombatStats(FRTSUnitData& Data, const FAttack* Attack, const FDamage* Damage, const FDefence* Defence)
@@ -548,7 +572,11 @@ namespace
 			Data.WeaponRange = Attack->Range;
 			Data.WeaponPeriod = Attack->CoolDown;
 		}
+#if RTS_HAS_RENDERING_HEADERS
+		Data.ArmorReduction = Defence ? Defence->NormalDmgImmune : 0.0f;
+#else
 		Data.ArmorReduction = Defence && Defence->bEnable ? Defence->NormalDmgImmune : 0.0f;
+#endif
 	}
 
 	void EnsureSelectionDataDefaults(FRTSUnitData& Data, int32 SubTypeIndex, uint32 IconSeed)
@@ -865,10 +893,10 @@ void URTSSelectionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection );
 	
-		static TStrongObjectPtr<UObjectLibrary> UIAssets(
-			UObjectLibrary::CreateLibrary(UTexture2D::StaticClass(), false, false));
-		UIAssets->LoadAssetsFromPaths({
-			TEXT("/RTSInputSystem/CommandIcons"), TEXT("/RTSInputSystem/Portraits")} );
+	static TStrongObjectPtr<UObjectLibrary> UIAssets(
+		UObjectLibrary::CreateLibrary(UTexture2D::StaticClass(), false, false));
+	UIAssets->LoadAssetsFromPaths({
+		TEXT("/RTSInputSystem/CommandIcons"), TEXT("/RTSInputSystem/Portraits")});
 	PreloadConfiguredAssets();
 
 	Instance = this;
@@ -893,12 +921,10 @@ void URTSSelectionSubsystem::PreloadConfiguredAssets()
 	}
 
 	TArray<FSoftObjectPath> AssetsToLoad;
-	auto AddPath = [&AssetsToLoad](const FSoftObjectPath& Path)
+	auto AddPath = [&AssetsToLoad](const FSoftObjectPath& Configured)
 	{
-		if (Path.IsValid())
-		{
-			AssetsToLoad.AddUnique(Path);
-		}
+		const FSoftObjectPath Path = ResolveOptionalHudAsset(Configured);
+		if (Path.IsValid()) AssetsToLoad.AddUnique(Path);
 	};
 
 	AddPath(DefaultEntityGrid.ToSoftObjectPath());
@@ -2925,10 +2951,10 @@ void URTSSelectionSubsystem::NotifyCommandProgressChanged(UObject* ProgressProvi
     UMassEntitySubsystem* Mass = World ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
     FMassEntityManager* Manager = Mass ? &Mass->GetMutableEntityManager() : nullptr;
     const FMassEntityHandle Handle = static_cast<FMassEntityHandle>(Entity);
-    const FVisualizing* Visual = Manager && Manager->IsEntityValid(Handle)
+    const FVisualizing* Visual = Manager && Manager->IsEntityActive(Handle)
         ? Manager->GetFragmentDataPtr<FVisualizing>(Handle) : nullptr;
-    AMassBattleAgentRenderer* Renderer = Visual ? Cast<AMassBattleAgentRenderer>(Visual->RendererActor) : nullptr;
-    FAgentRenderBatchData* Batch = Renderer ? Renderer->SpawnedRenderBatches.Find(Visual->RenderBatchId) : nullptr;
+    AMassBattleAgentRenderer* Renderer = ResolveRTSAgentRenderer(this, Visual);
+    FAgentRenderBatchData* Batch = IsValid(Renderer) ? Renderer->SpawnedRenderBatches.Find(Visual->RenderBatchId) : nullptr;
     if (Batch && Batch->SpawnedNiagaraSystem && Visual->InstanceId >= 0)
     {
         FVector4 Progress(0, 0, 0, 0);
@@ -3115,6 +3141,25 @@ void URTSSelectionSubsystem::NavigateCommandLoadout(FName LoadoutId)
             GetLocalPlayer()->GetSubsystem<URTSCommandSubsystem>()->RequestNavigation(Grid, nullptr);
 }
 
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRTSProjectFeedbackAssetsTest, "Winyunq.RTSInputSystem.Orders.FeedbackAssets",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-
-
+bool FRTSProjectFeedbackAssetsTest::RunTest(const FString&)
+{
+	const FSoftObjectPath OldIcon(TEXT("/Game/UI/HeadUpDisplay/WW2Unified/Buildings/T_WW2_Buildings_Airfield.T_WW2_Buildings_Airfield"));
+	const FSoftObjectPath Bundled(TEXT("/RTSInputSystem/CommandIcons/T_WW2_Buildings_Airfield.T_WW2_Buildings_Airfield"));
+	const FSoftObjectPath Expected = FPackageName::DoesPackageExist(OldIcon.GetLongPackageName()) ? OldIcon : Bundled;
+	TestTrue(TEXT("Prefer the host icon, then its packaged equivalent"), ResolveOptionalHudAsset(OldIcon) == Expected);
+	TestNotNull(TEXT("Command slot reads the resolved icon"), LoadConfiguredTexture(TSoftObjectPtr<UTexture2D>(OldIcon)));
+	TestTrue(TEXT("Existing plugin references stay intact"), ResolveOptionalHudAsset(Bundled) == Bundled);
+	const URTSInputPanelSettings* Settings = GetDefault<URTSInputPanelSettings>();
+	if (Settings->bEnableMoveCommandFeedback)
+	{
+		TestNotNull(TEXT("Command cursor"), Settings->CommandFeedbackMesh.LoadSynchronous());
+		TestNotNull(TEXT("Move material"), Settings->CommandFeedbackMoveMaterial.LoadSynchronous());
+		TestNotNull(TEXT("Attack material"), Settings->CommandFeedbackAttackMaterial.LoadSynchronous());
+	}
+	return true;
+}
+#endif
